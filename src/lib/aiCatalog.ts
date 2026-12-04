@@ -95,6 +95,7 @@ const GLM_MODELS: CatalogModel[] = [
 ];
 
 // Prices checked September 2026; free OpenRouter ids change often, any id can be typed in.
+// OpenRouter's free list was last checked on 2026-12-04 (qwen/qwen3.8-27b:free had been retired).
 export const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: "gemini",
@@ -131,7 +132,6 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     sharedDailyLimit: 50,
     models: [
       { id: "google/gemma-4-31b-it:free", label: "Gemma 4 31B (free)", vision: true, inputPer1M: 0, outputPer1M: 0, free: "OpenRouter free quota", freeLimit: { requestsPerMinute: 20 }, summary: "Free open model; plain OCR close to Gemini Flash, weaker on stylised text and ~8× slower. Good as a backup reader." },
-      { id: "qwen/qwen3.8-27b:free", label: "Qwen 3.8 27B (free)", vision: true, inputPer1M: 0, outputPer1M: 0, free: "OpenRouter free quota", freeLimit: { requestsPerMinute: 20 }, summary: "Free vision model, good with CJK text." },
       { id: "google/gemma-4-26b-a4b-it:free", label: "Gemma 4 26B A4B (free)", vision: true, inputPer1M: 0, outputPer1M: 0, free: "OpenRouter free quota", freeLimit: { requestsPerMinute: 20 }, summary: "Faster, smaller free Gemma." },
       { id: "nvidia/nemotron-3-super-120b-a12b:free", label: "Nemotron 3 Super (free, text)", vision: false, inputPer1M: 0, outputPer1M: 0, free: "OpenRouter free quota", freeLimit: { requestsPerMinute: 20 }, summary: "Free text model for translation only." },
     ],
@@ -263,7 +263,7 @@ export const SETUP_RECIPES: SetupRecipe[] = [
     free: true,
     reader: ["openrouter", "google/gemma-4-31b-it:free"],
     translator: ["openrouter", "google/gemma-4-31b-it:free"],
-    readerFallback: ["openrouter", "qwen/qwen3.8-27b:free"],
+    readerFallback: ["openrouter", "google/gemma-4-26b-a4b-it:free"],
     translatorFallback: ["openrouter", "nvidia/nemotron-3-super-120b-a12b:free"],
   },
   {

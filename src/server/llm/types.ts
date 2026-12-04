@@ -115,6 +115,10 @@ export const isRetryable = (error: unknown) => {
   if (status === 408 || status === 409 || status === 429 || (status !== undefined && status >= 500)) {
     return true;
   }
+  // Any other 4xx is the provider's final word (unknown model, bad request,
+  // no access). Its text may still say "unavailable": OpenRouter answers 404
+  // "This model is unavailable for free" for a retired free model.
+  if (status !== undefined && status >= 400 && status < 500) return false;
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
   return /rate limit|too many requests|overloaded|unavailable|timeout|econnreset|fetch failed/.test(message);
 };

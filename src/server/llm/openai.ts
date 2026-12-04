@@ -59,7 +59,12 @@ export const callOpenAiCompatible = async (
     const blocked =
       !quota && response.status !== 429 && response.status < 500 && isContentFilterError(`${message} ${raw.slice(0, 2000)}`);
     throw new ModelCallError(
-      blocked ? `The provider refused this request (content filter, ${response.status}): ${message}` : `${response.status}: ${message}`,
+      blocked
+        ? `The provider refused this request (content filter, ${response.status}): ${message}`
+        : response.status === 404
+          ? // An unknown or retired model id; retrying cannot help.
+            `404: ${message} (model "${endpoint.model}" is not available from this provider; choose another model in Settings)`
+          : `${response.status}: ${message}`,
       {
         status: response.status,
         retryAfterMs: retryAfterMs && retryAfterMs > 0 ? retryAfterMs : undefined,

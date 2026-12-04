@@ -18,11 +18,27 @@ import { CallBudget, isRetryable, ModelCallError, ModelRequest, ModelUsage } fro
  */
 
 const globalState = globalThis as unknown as {
-  __modelCallState?: { cooldowns: Map<string, number>; exhausted: Map<string, number> };
+  __modelCallState?: {
+    cooldowns: Map<string, number>;
+    exhausted: Map<string, number>;
+    /** Keys a provider rejected as invalid, with the time they may be tried again. */
+    rejected?: Map<string, number>;
+  };
 };
-const state =
+const state: NonNullable<typeof globalState.__modelCallState> =
   globalState.__modelCallState ||
   (globalState.__modelCallState = { cooldowns: new Map(), exhausted: new Map() });
+const rejectedKeys = state.rejected || (state.rejected = new Map<string, number>());
+
+/** A rejected key is skipped this long; the user may have fixed it in the provider's console meanwhile. */
+const REJECTED_KEY_MS = 6 * 3_600_000;
+
+/** The provider says this key itself is wrong (revoked, mistyped), not the request. */
+const isRejectedKey = (failure: ModelCallError) =>
+  (failure.status === 400 || failure.status === 401 || failure.status === 403) &&
+  /API_KEY_INVALID|api key not valid|invalid api key|incorrect api key|invalid_api_key|no auth credentials found|invalid authentication/i.test(
+    failure.message,
+  );
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One finished attempt, reported to whoever is tracking calls (the usage ledger). */
@@ -117,9 +133,16 @@ const callOnce = async (
   let lastError: unknown = null;
   for (let round = 0; round < maxRounds; round += 1) {
     const now = Date.now();
-    const usable = keys.filter((key) => parkedUntil(key) <= now);
+    const valid = keys.filter((key) => (rejectedKeys.get(key) || 0) <= now);
+    if (valid.length === 0) {
+      throw new ModelCallError(
+        `${provider.name}: ${keys.length > 1 ? `all ${keys.length} API keys were` : "the API key was"} rejected as invalid (${keys.map(keyHint).join(", ")}). Replace ${keys.length > 1 ? "them" : "it"} in Settings.`,
+        { status: 401 },
+      );
+    }
+    const usable = valid.filter((key) => parkedUntil(key) <= now);
     if (usable.length === 0) {
-      const resetsAt = Math.min(...keys.map((key) => parkedUntil(key) || now));
+      const resetsAt = Math.min(...valid.map((key) => parkedUntil(key) || now));
       throw new ModelCallError(
         `${provider.name}: the daily quota of ${choice.model} is used up${keys.length > 1 ? " on every key" : ""}; it resets around ${timeOfDay(resetsAt)}.`,
         { status: 429, quota: { scope: "day", resetAt: new Date(resetsAt).toISOString() } },
@@ -187,6 +210,13 @@ const callOnce = async (
         const until = Date.parse(failure.quota.resetAt || "") || Date.now() + 3_600_000;
         const parkedSlot = sharedPool && /free-models-per-day/i.test(failure.message) ? `${key}:*` : slot(key);
         state.exhausted.set(parkedSlot, Math.max(until, Date.now() + 60_000));
+        round -= 1; // switching keys is not a retry
+        continue;
+      }
+      if (isRejectedKey(failure)) {
+        // One bad key must not fail a call the other keys can answer; it is
+        // skipped for a while and stays visible in the usage ledger.
+        rejectedKeys.set(key, Date.now() + REJECTED_KEY_MS);
         round -= 1; // switching keys is not a retry
         continue;
       }
