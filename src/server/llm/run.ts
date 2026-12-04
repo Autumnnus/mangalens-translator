@@ -23,12 +23,32 @@ const globalState = globalThis as unknown as {
     exhausted: Map<string, number>;
     /** Keys a provider rejected as invalid, with the time they may be tried again. */
     rejected?: Map<string, number>;
+    /** Models that kept answering "busy", skipped until the given time. */
+    down?: Map<string, { until: number; streak: number }>;
   };
 };
 const state: NonNullable<typeof globalState.__modelCallState> =
   globalState.__modelCallState ||
   (globalState.__modelCallState = { cooldowns: new Map(), exhausted: new Map() });
 const rejectedKeys = state.rejected || (state.rejected = new Map<string, number>());
+const downModels = state.down || (state.down = new Map<string, { until: number; streak: number }>());
+
+/**
+ * A model that used up all its tries on "busy" answers is skipped for a
+ * while, so a long queue does not spend half a minute per page finding out
+ * again (a rate-limited free fallback did exactly that, 1263 times in five
+ * hours). Rate limits: 2 minutes, doubling up to 30. Overload (503) comes
+ * and goes within seconds on a model that otherwise works, so it only costs
+ * 45 seconds, up to 5 minutes. One success clears either.
+ */
+const DOWN = {
+  limited: { base: 2 * 60_000, max: 30 * 60_000 },
+  overloaded: { base: 45_000, max: 5 * 60_000 },
+};
+const markDown = (id: string, kind: keyof typeof DOWN) => {
+  const streak = (downModels.get(id)?.streak || 0) + 1;
+  downModels.set(id, { until: Date.now() + Math.min(DOWN[kind].max, DOWN[kind].base * 2 ** (streak - 1)), streak });
+};
 
 /** A rejected key is skipped this long; the user may have fixed it in the provider's console meanwhile. */
 const REJECTED_KEY_MS = 6 * 3_600_000;
@@ -148,6 +168,15 @@ const callOnce = async (
   const parkedUntil = (key: string) =>
     Math.max(state.exhausted.get(slot(key)) || 0, sharedPool ? state.exhausted.get(`${key}:*`) || 0 : 0);
 
+  const downId = `${choice.providerId}:${choice.model}`;
+  const down = downModels.get(downId);
+  if (down && down.until > Date.now()) {
+    // No request is sent; 429 lets the caller move on to the next model.
+    throw new ModelCallError(`${choice.model} is skipped until ${timeOfDay(down.until)}: it kept answering "busy"`, {
+      status: 429,
+    });
+  }
+
   const maxRounds = 4;
   let lastError: unknown = null;
   let overloads = 0;
@@ -218,6 +247,7 @@ const callOnce = async (
       usage.push(toBreakdown(choice, provider, result.usage));
       report("ok", result.usage, result.limits?.length ? { windows: result.limits } : undefined);
       state.cooldowns.delete(slot(key));
+      downModels.delete(downId);
       return result.json;
     } catch (error) {
       lastError = error;
@@ -248,7 +278,10 @@ const callOnce = async (
         // Rotating keys does not help against a model without capacity:
         // one more try after a short wait, then the fallbacks.
         overloads += 1;
-        if (overloads >= OVERLOAD_TRIES) throw error;
+        if (overloads >= OVERLOAD_TRIES) {
+          markDown(downId, "overloaded");
+          throw error;
+        }
         const pause = Date.now() + Math.min(20_000, failure.retryAfterMs || 6_000);
         for (const other of valid) state.cooldowns.set(slot(other), pause);
         continue;
@@ -258,6 +291,8 @@ const callOnce = async (
       state.cooldowns.set(slot(key), Date.now() + Math.min(60_000, wait));
     }
   }
+  // Every round ended on a rate limit or an outage.
+  markDown(downId, "limited");
   throw lastError;
 };
 

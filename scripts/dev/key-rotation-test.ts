@@ -81,6 +81,11 @@ const main = async () => {
   const busy = await callModel({ ai, choice: { providerId: "p", model: "busy" }, fallback: { providerId: "p", model: "good" }, stage: "translation", request, usage });
   check("an overloaded model gets two tries, then the fallback answers", busy.fallbackUsed && seen.filter((entry) => entry.model === "busy").length === 2 && seen.length === 3, `${seen.map((entry) => entry.model).join(" -> ")} in ${Math.round((Date.now() - started) / 1000)} s`);
 
+  // 5b. The model that just ran out of tries is skipped on the next call: no request for it.
+  seen.length = 0;
+  const skipped = await callModel({ ai, choice: { providerId: "p", model: "busy" }, fallback: { providerId: "p", model: "good" }, stage: "translation", request, usage });
+  check("a model that kept answering busy is skipped on the next call", skipped.fallbackUsed && seen.length === 1 && seen[0].model === "good", seen.map((entry) => entry.model).join(" -> "));
+
   // 6. No fallback configured: a cheaper sibling from the same catalog preset answers.
   seen.length = 0;
   const openrouter = {
@@ -101,7 +106,7 @@ const main = async () => {
   check("a cancelled job makes no further request", cancelled instanceof Error && seen.length === 0, `${seen.length} requests; ${cancelled instanceof Error ? cancelled.message : "no error"}`);
 
   server.close();
-  console.log(`\n${7 - failed}/7 passed`);
+  console.log(`\n${8 - failed}/8 passed`);
   process.exit(failed ? 1 : 0);
 };
 void main();
