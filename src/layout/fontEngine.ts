@@ -110,6 +110,26 @@ const commandsToPathData = (commands: opentype.PathCommand[]) => {
   return d;
 };
 
+/** Compresses outline x coordinates around `origin` (glyph run start). */
+const condenseCommands = (
+  commands: opentype.PathCommand[],
+  origin: number,
+  scaleX: number,
+): opentype.PathCommand[] =>
+  commands.map((command) => {
+    const scaled = { ...command } as opentype.PathCommand & { x?: number; x1?: number; x2?: number };
+    if (typeof scaled.x === "number") scaled.x = origin + scaled.x * scaleX;
+    if (typeof scaled.x1 === "number") scaled.x1 = origin + scaled.x1 * scaleX;
+    if (typeof scaled.x2 === "number") scaled.x2 = origin + scaled.x2 * scaleX;
+    return scaled;
+  });
+
+/**
+ * `scaleX` < 1 condenses the run horizontally: advances, kerning, spacing
+ * and outlines all shrink by the same factor, so `FontMetrics.measure` times
+ * `scaleX` is the exact width. Scaling the outlines (not the SVG group) keeps
+ * the stroke width uniform.
+ */
 export const textToPathData = (
   loaded: LoadedFont,
   text: string,
@@ -117,11 +137,16 @@ export const textToPathData = (
   baseline: number,
   fontSize: number,
   letterSpacing: number,
+  scaleX = 1,
 ) => {
   const { glyphs } = layoutGlyphs(loaded.font, text, fontSize, letterSpacing);
   return glyphs
     .map(({ glyph, x: offset }) =>
-      commandsToPathData(glyph.getPath(x + offset, baseline, fontSize).commands),
+      commandsToPathData(
+        scaleX === 1
+          ? glyph.getPath(x + offset, baseline, fontSize).commands
+          : condenseCommands(glyph.getPath(offset, baseline, fontSize).commands, x, scaleX),
+      ),
     )
     .filter(Boolean)
     .join("");

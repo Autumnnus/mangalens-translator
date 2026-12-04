@@ -154,10 +154,17 @@ export interface TypesetResult {
   fontSize: number;
   lineHeight: number;
   lines: TypesetLine[];
-  /** True when the text could not be made to fit even at the minimum size. */
+  /** True when the text could not be made to fit even at the floor size. */
   overflow: boolean;
   block: Box;
+  /** Letter spacing (em) the lines were set with; tighter than the style when the fit needed it. */
+  letterSpacing: number;
+  /** Horizontal glyph scale (1 = normal, 0.9 = condensed to 90%). */
+  scaleX: number;
 }
+
+/** How tightly a run is set: letter spacing (em) and horizontal glyph scale. */
+type SetWidth = { letterSpacing: number; scaleX: number };
 
 export interface TypesetOptions {
   text: string;
@@ -169,6 +176,17 @@ export interface TypesetOptions {
   metrics: FontMetrics;
   minFontSize: number;
   maxFontSize: number;
+  /**
+   * Smallest size the fit may drop to, below `minFontSize`, when nothing
+   * fits there even with tighter spacing and condensed glyphs. Defaults to
+   * `minFontSize`.
+   */
+  floorFontSize?: number;
+  /**
+   * Centre of the source lettering. The block is centred on it (clamped to
+   * the shape) instead of on the middle of the shape.
+   */
+  anchor?: Point;
   /** Turkish needs locale-aware casing ("i" -> "İ"). */
   locale?: string;
   /** Lines the source lettering used; a translation stacked far taller gets compacted. */
@@ -289,11 +307,17 @@ const planLines = (
   count: number,
   lineHeight: number,
   glyphHeight: number,
+  anchorY?: number,
 ): LinePlan | null => {
   const b = shape.bounds;
   const total = count * lineHeight;
   if (total > b.h + 0.01) return null;
-  const top = b.y + (b.h - total) / 2;
+  // Centred on the source lettering when known, kept inside the shape. The
+  // chords below are then measured at the rows the lines really occupy.
+  const top =
+    anchorY === undefined
+      ? b.y + (b.h - total) / 2
+      : Math.min(Math.max(anchorY - total / 2, b.y), b.y + b.h - total);
   const widths: number[] = [];
   const tops: number[] = [];
   const centers: number[] = [];
@@ -375,6 +399,7 @@ const layoutAtSize = (
   paragraphs: string[][],
   fontSize: number,
   options: TypesetOptions,
+  set: SetWidth,
   allowOverflow: boolean,
   allowSplit = allowOverflow,
 ): TypesetResult | null => {
@@ -382,7 +407,7 @@ const layoutAtSize = (
   const lineHeight = fontSize * style.lineHeight;
   const glyphHeight = fontSize * (metrics.ascent + metrics.descent);
   const measure = (text: string) =>
-    metrics.measure(text, fontSize, style.letterSpacing);
+    metrics.measure(text, fontSize, set.letterSpacing) * set.scaleX;
   const spaceWidth = measure("a a") - measure("aa");
   const maxLines = Math.max(1, Math.floor((shape.bounds.h + 0.01) / lineHeight));
   const widestChord = (() => {
@@ -429,7 +454,7 @@ const layoutAtSize = (
   } | null = null;
 
   for (let count = Math.max(1, words.length); count <= maxLines; count += 1) {
-    const plan = planLines(shape, count, lineHeight, glyphHeight);
+    const plan = planLines(shape, count, lineHeight, glyphHeight, options.anchor?.[1]);
     if (!plan) break;
     // Distribute line budget across forced paragraphs.
     const distribute = (remaining: number, index: number): string[] | null => {
@@ -500,6 +525,7 @@ const layoutAtSize = (
       lineHeight,
       options,
       measure,
+      set,
       true,
     );
   }
@@ -511,6 +537,7 @@ const layoutAtSize = (
     lineHeight,
     options,
     measure,
+    set,
     false,
   );
 };
@@ -522,20 +549,29 @@ const finish = (
   lineHeight: number,
   options: TypesetOptions,
   measure: (text: string) => number,
+  set: SetWidth,
   overflow: boolean,
 ): TypesetResult => {
   const { metrics, style } = options;
   const glyphHeight = fontSize * (metrics.ascent + metrics.descent);
+  const anchorX = options.anchor?.[0];
   const placed: TypesetLine[] = lines.map((text, index) => {
     const width = measure(text);
     const centerX = plan.centers[index];
     const available = plan.widths[index];
+    const chordLeft = centerX - available / 2;
+    // Centred lines sit on the source lettering's centre as far as their
+    // chord allows; a line as wide as its chord ends up centred on it.
+    const centred =
+      anchorX === undefined || width >= available
+        ? centerX - width / 2
+        : Math.min(Math.max(anchorX - width / 2, chordLeft), chordLeft + available - width);
     const x =
       style.align === "left"
-        ? centerX - available / 2
+        ? chordLeft
         : style.align === "right"
           ? centerX + available / 2 - width
-          : centerX - width / 2;
+          : centred;
     const baseline =
       plan.tops[index] +
       (lineHeight - glyphHeight) / 2 +
@@ -555,8 +591,23 @@ const finish = (
       w: Math.max(0, right - left),
       h: lines.length * lineHeight,
     },
+    letterSpacing: set.letterSpacing,
+    scaleX: set.scaleX,
   };
 };
+
+/**
+ * Fit ladder, least visible change first. Each step only wins over the
+ * previous choice when it buys clearly larger text (`gain`, relative to the
+ * normal setting) or when the previous one does not fit at all:
+ * tighter letter spacing, then glyphs condensed to 95% and 90%.
+ */
+const SET_WIDTH_STEPS = [
+  { tracking: 0, scaleX: 1, gain: 1 },
+  { tracking: -0.025, scaleX: 1, gain: 1.03 },
+  { tracking: -0.025, scaleX: 0.95, gain: 1.1 },
+  { tracking: -0.025, scaleX: 0.9, gain: 1.18 },
+] as const;
 
 export const typesetText = (options: TypesetOptions): TypesetResult | null => {
   const { style } = options;
@@ -566,23 +617,31 @@ export const typesetText = (options: TypesetOptions): TypesetResult | null => {
   const paragraphs = tokenize(source);
   if (paragraphs.every((paragraph) => paragraph.length === 0)) return null;
 
+  const normal: SetWidth = { letterSpacing: style.letterSpacing, scaleX: 1 };
   if (style.fontSize !== "auto") {
-    return layoutAtSize(paragraphs, style.fontSize, options, true);
+    return layoutAtSize(paragraphs, style.fontSize, options, normal, true);
   }
 
   const min = Math.min(options.minFontSize, options.maxFontSize);
   const max = Math.max(options.minFontSize, options.maxFontSize);
+  const floor = Math.min(min, options.floorFontSize ?? min);
+  const steps = SET_WIDTH_STEPS.map((step) => ({
+    gain: step.gain,
+    set: {
+      letterSpacing: Math.max(-0.2, style.letterSpacing + step.tracking),
+      scaleX: step.scaleX,
+    },
+  }));
+  const tightest = steps[steps.length - 1].set;
 
-  // Largest size at which the text fits; hyphenation optionally allowed.
-  const search = (allowSplit: boolean): TypesetResult | null => {
-    const atMax = layoutAtSize(paragraphs, max, options, false, allowSplit);
-    if (atMax) return atMax;
-    let low = min;
-    let high = max;
+  // Largest size in [low, high] at which the text fits.
+  const search = (allowSplit: boolean, set: SetWidth, low: number, high: number): TypesetResult | null => {
+    const atHigh = layoutAtSize(paragraphs, high, options, set, false, allowSplit);
+    if (atHigh) return atHigh;
     let best: TypesetResult | null = null;
     for (let iteration = 0; iteration < 14; iteration += 1) {
       const mid = (low + high) / 2;
-      const attempt = layoutAtSize(paragraphs, mid, options, false, allowSplit);
+      const attempt = layoutAtSize(paragraphs, mid, options, set, false, allowSplit);
       if (attempt) {
         best = attempt;
         low = mid;
@@ -594,20 +653,51 @@ export const typesetText = (options: TypesetOptions): TypesetResult | null => {
     return best;
   };
 
-  // Hyphenation is ugly, so it only wins when it buys clearly larger text
-  // (a single very long word in a narrow balloon).
-  const unsplit = search(false);
+  // Walks the ladder over one size range; see SET_WIDTH_STEPS. Below the
+  // minimum size every step is a compromise and setting tighter comes
+  // before shrinking further, so there the largest result wins outright.
+  const ladder = (allowSplit: boolean, low: number, high: number, belowMin = false): TypesetResult | null => {
+    let chosen: { result: TypesetResult; gain: number } | null = null;
+    for (const step of steps) {
+      if (chosen && chosen.result.fontSize >= high - 0.15) break;
+      const result = search(allowSplit, step.set, low, high);
+      if (!result) continue;
+      const required = belowMin ? 1.01 : step.gain / (chosen?.gain ?? 1);
+      if (!chosen || result.fontSize >= chosen.result.fontSize * required) {
+        chosen = { result, gain: step.gain };
+      }
+    }
+    return chosen?.result ?? null;
+  };
+
   const longestWord = paragraphs.reduce(
     (max, paragraph) =>
       paragraph.reduce((inner, word) => Math.max(inner, letterCount(Array.from(word))), max),
     0,
   );
-  const split = longestWord >= MIN_SPLIT_LETTERS ? search(true) : null;
+  const splittable = longestWord >= MIN_SPLIT_LETTERS;
+
+  // Hyphenation is ugly, so it only wins when it buys clearly larger text
+  // (a single very long word in a narrow balloon).
+  const unsplit = ladder(false, min, max);
+  const split = splittable ? search(true, normal, min, max) : null;
   if (split && (!unsplit || split.fontSize > unsplit.fontSize * 1.35)) {
     return split;
   }
   if (unsplit) return compact(unsplit, paragraphs, options, min);
-  return layoutAtSize(paragraphs, min, options, true, longestWord >= MIN_SPLIT_LETTERS);
+
+  // Nothing fits at the minimum size even set tighter: smaller text down to
+  // the floor, then hyphenation. The text never gets a backing painted
+  // behind it, so the last resort is the floor size with `overflow` set.
+  if (floor < min) {
+    const smaller = ladder(false, floor, min, true);
+    if (smaller) return smaller;
+  }
+  if (splittable) {
+    const hyphenated = ladder(true, floor, max, true);
+    if (hyphenated) return hyphenated;
+  }
+  return layoutAtSize(paragraphs, floor, options, tightest, true, splittable);
 };
 
 const singleWordShare = (result: TypesetResult) =>
@@ -631,7 +721,7 @@ const compact = (
   if (lines < 4 || !taller || singleWordShare(largest) < 0.5) return largest;
   const floor = Math.max(min, largest.fontSize * 0.72);
   for (let size = largest.fontSize * 0.95; size >= floor; size *= 0.95) {
-    const attempt = layoutAtSize(paragraphs, size, options, false, false);
+    const attempt = layoutAtSize(paragraphs, size, options, largest, false, false);
     if (attempt && attempt.lines.length <= lines - 2) return attempt;
   }
   return largest;

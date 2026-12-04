@@ -1,5 +1,6 @@
 import { GoogleGenAI, HarmBlockThreshold, HarmCategory, ThinkingLevel } from "@google/genai";
 import { parseGeminiQuota } from "./limits";
+import { isRefusalText } from "./refusal";
 import { ModelCallError, ModelRequest, ModelResponse, parseJsonAnswer, ProviderEndpoint } from "./types";
 
 const SAFETY_SETTINGS = [
@@ -86,6 +87,12 @@ export const callGemini = async (
   try {
     return { json: parseJsonAnswer(response.text), usage };
   } catch (error) {
+    if (isRefusalText(response.text)) {
+      throw new ModelCallError(`The model refused this request: ${response.text.replace(/\s+/g, " ").trim().slice(0, 200)}`, {
+        usage,
+        blocked: true,
+      });
+    }
     throw new ModelCallError(error instanceof Error ? error.message : String(error), { usage });
   }
 };

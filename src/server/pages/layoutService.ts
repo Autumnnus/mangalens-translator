@@ -10,10 +10,11 @@ import {
   listObjects,
   uploadObject,
 } from "@/lib/storage";
+import { countAttention } from "@/server/pipeline/regionStatus";
 import { loadServerFonts } from "@/server/render/fonts";
-import { renderPage } from "@/server/render/renderPage";
+import { MaskResolutions, renderPage } from "@/server/render/renderPage";
 import { TextBubble } from "@/types";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import sharp from "sharp";
 
 export type OwnedImage = typeof images.$inferSelect & { seriesId: string };
@@ -109,6 +110,29 @@ const deleteByPrefixQuietly = async (prefix: string) => {
   }
 };
 
+/**
+ * The page card's attention count (usage.processing.attention) follows the
+ * applied layout, so editor fixes clear it. Updated in place in the JSON so
+ * a concurrent usage append is not overwritten; pages without a processing
+ * record are left alone. Best effort: the render is already applied.
+ */
+const refreshAttention = async (imageId: string, layout: PageLayout) => {
+  const attention = countAttention(layout.regions);
+  const updated = attention
+    ? sql`jsonb_set(${images.usage}, '{processing,attention}', ${JSON.stringify(attention)}::jsonb)`
+    : sql`(${images.usage} #- '{processing,attention}')`;
+  try {
+    await db
+      .update(images)
+      .set({
+        usage: sql`case when jsonb_typeof(${images.usage} -> 'processing') = 'object' then ${updated} else ${images.usage} end`,
+      })
+      .where(eq(images.id, imageId));
+  } catch (error) {
+    console.warn("Attention count refresh failed", imageId, error);
+  }
+};
+
 export interface RenderResult {
   layout: PageLayout;
   key: string;
@@ -128,7 +152,12 @@ export interface RenderResult {
 export const renderImage = async (
   image: OwnedImage,
   requestedLayout: PageLayout | null,
-  options: { apply: boolean; original?: Buffer },
+  options: {
+    apply: boolean;
+    original?: Buffer;
+    /** Masks already resolved against this original (the pipeline's fit check). */
+    resolutions?: MaskResolutions;
+  },
 ): Promise<RenderResult> => {
   const loaded = requestedLayout
     ? null
@@ -140,7 +169,13 @@ export const renderImage = async (
   layout = scaleLayout(layout, dimensions.width, dimensions.height);
 
   const fonts = await loadServerFonts();
-  const rendered = await renderPage({ original, layout, fonts, format: "auto" });
+  const rendered = await renderPage({
+    original,
+    layout,
+    fonts,
+    format: "auto",
+    resolutions: options.resolutions,
+  });
   const extension = extensionFor(rendered.contentType);
 
   if (!options.apply) {
@@ -161,6 +196,12 @@ export const renderImage = async (
 
   const key = `${image.seriesId}/translated_v2_${image.id}_${Date.now()}.${extension}`;
   await uploadObject(key, rendered.image, rendered.contentType);
+  // An applied layout is a finished translation: a "read" marker left from
+  // an interrupted run must not make the next run skip the reading.
+  const appliedLayout: PageLayout = {
+    ...rendered.layout,
+    meta: { ...rendered.layout.meta, progress: "translated" },
+  };
 
   const previousKey = image.translatedKey || null;
   const keepLegacy =
@@ -172,13 +213,15 @@ export const renderImage = async (
       legacyTranslatedKey: keepLegacy
         ? previousKey
         : image.legacyTranslatedKey,
-      layout: rendered.layout,
+      layout: appliedLayout,
       layoutVersion: 2,
       status: "completed",
       renderedAt: new Date(),
       updatedAt: new Date(),
     })
     .where(eq(images.id, image.id));
+
+  await refreshAttention(image.id, appliedLayout);
 
   // A previous v2 render is disposable; the legacy render is never removed here.
   if (
@@ -193,7 +236,7 @@ export const renderImage = async (
   }
 
   return {
-    layout: rendered.layout,
+    layout: appliedLayout,
     key,
     url: await getPresignedViewUrl(key),
     width: rendered.width,

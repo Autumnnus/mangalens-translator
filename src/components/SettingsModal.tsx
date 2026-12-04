@@ -15,6 +15,7 @@ import { useUIStore } from "@/stores/useUIStore";
 import { Gauge, Plus } from "lucide-react";
 import React, { useEffect, useState } from "react";
 import ModelPicker from "./ai/ModelPicker";
+import MtCard from "./ai/MtCard";
 import ProviderCard, { SYSTEM_PROVIDER_ID } from "./ai/ProviderCard";
 import SetupRecipes from "./ai/SetupRecipes";
 import { CapacityBanner } from "./ai/UsageModal";
@@ -488,6 +489,16 @@ const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings }) => {
               Any OpenAI-compatible API works (OpenAI, OpenRouter, DeepSeek, GLM, Qwen, local servers). Several keys of
               one provider are rotated; on free plans each key usually has its own daily quota.
             </p>
+          </Section>
+        )}
+
+        {ai && (
+          <Section label="Refused lines">
+            <p className="text-xs leading-relaxed text-ink-3">
+              When a model refuses a page, it is retried in smaller parts with your fallback models; lines that are
+              still refused stay untranslated and are marked on the page. Optionally, machine translation fills them in.
+            </p>
+            <MtCard value={ai.mt} onChange={(mt) => setAi({ ...ai, mt })} />
           </Section>
         )}
 

@@ -5,7 +5,7 @@ import { AiModelChoice, AiProviderConfig, AiSettings, UsageBreakdown } from "@/t
 import { callGemini } from "./gemini";
 import { callOpenAiCompatible } from "./openai";
 import { providerBaseUrl, providerKeys } from "./settings";
-import { isRetryable, ModelCallError, ModelRequest, ModelUsage } from "./types";
+import { CallBudget, isRetryable, ModelCallError, ModelRequest, ModelUsage } from "./types";
 
 /**
  * Runs one model call for a pipeline stage: picks the provider, rotates its
@@ -52,6 +52,9 @@ const tracking = new AsyncLocalStorage<ModelCallObserver>();
 /** Reports every model call made inside `fn` to `observer`. */
 export const trackModelCalls = <T>(observer: ModelCallObserver, fn: () => Promise<T>) => tracking.run(observer, fn);
 
+/** Reports a call made outside `callModel` (machine translation) to the current observer. */
+export const reportModelCall = (event: ModelCallEvent) => tracking.getStore()?.(event);
+
 export const listCost = (choice: AiModelChoice, usage: ModelUsage) => {
   const known = catalogModel(choice.model);
   const input = choice.inputPer1M ?? known?.inputPer1M ?? 0;
@@ -97,6 +100,7 @@ const callOnce = async (
   stage: AiStage,
   request: ModelRequest,
   usage: UsageBreakdown[],
+  budget?: CallBudget,
 ) => {
   const provider = ai.providers.find((entry) => entry.id === choice.providerId);
   if (!provider) throw new ModelCallError(`Provider ${choice.providerId} is not configured`);
@@ -125,6 +129,15 @@ const callOnce = async (
       (a, b) => (state.cooldowns.get(slot(a)) || 0) - (state.cooldowns.get(slot(b)) || 0),
     );
     const key = ordered[0];
+    // Every request of a budgeted call counts, retries and fallbacks included.
+    if (budget) {
+      if (budget.remaining <= 0) {
+        throw new ModelCallError("Skipped: this page used up its extra calls for working around refusals", {
+          capped: true,
+        });
+      }
+      budget.remaining -= 1;
+    }
     const readyAt = state.cooldowns.get(slot(key)) || 0;
     if (readyAt > now) await sleep(Math.min(60_000, readyAt - now));
     const started = Date.now();
@@ -202,6 +215,7 @@ export const callModel = async ({
   stage,
   request,
   usage,
+  budget,
 }: {
   ai: AiSettings;
   choice: AiModelChoice;
@@ -209,17 +223,19 @@ export const callModel = async ({
   stage: AiStage;
   request: ModelRequest;
   usage: UsageBreakdown[];
+  /** Extra calls (refusal workarounds) draw every request from this budget. */
+  budget?: CallBudget;
 }): Promise<{ json: unknown; model: string; fallbackUsed: boolean }> => {
   try {
-    return { json: await callOnce(ai, choice, stage, request, usage), model: choice.model, fallbackUsed: false };
+    return { json: await callOnce(ai, choice, stage, request, usage, budget), model: choice.model, fallbackUsed: false };
   } catch (error) {
     labelStage(error, stage);
     const sameModel = fallback?.model === choice.model && fallback?.providerId === choice.providerId;
     // A refusal is where a second model helps most: providers filter adult
     // content very differently.
-    if (!fallback || sameModel) throw error;
+    if (!fallback || sameModel || (error as ModelCallError).capped) throw error;
     try {
-      return { json: await callOnce(ai, fallback, stage, request, usage), model: fallback.model, fallbackUsed: true };
+      return { json: await callOnce(ai, fallback, stage, request, usage, budget), model: fallback.model, fallbackUsed: true };
     } catch (fallbackError) {
       const first = error instanceof Error ? error.message : String(error);
       const second = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
@@ -231,7 +247,10 @@ export const callModel = async ({
           (error as ModelCallError).quota?.scope === "day" && (fallbackError as ModelCallError).quota?.scope === "day"
             ? (fallbackError as ModelCallError).quota
             : undefined,
-        blocked: (fallbackError as ModelCallError).blocked,
+        // Either refusal counts: the content was refused somewhere, and the
+        // pipeline works around refusals instead of failing the page.
+        blocked: (error as ModelCallError).blocked || (fallbackError as ModelCallError).blocked,
+        capped: (fallbackError as ModelCallError).capped,
       });
     }
   }

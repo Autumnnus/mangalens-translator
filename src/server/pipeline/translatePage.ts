@@ -4,13 +4,18 @@ import { createLayout, createRegion } from "@/layout/defaults";
 import { PageLayout, pageLayoutSchema, Region } from "@/layout/types";
 import { detectTextBlocks } from "@/server/detect/textDetector";
 import { resolveAiSettings } from "@/server/llm/settings";
+import { createCallBudget } from "@/server/llm/types";
 import { combineUsage } from "@/server/llm/usage";
-import { loadOriginal, OwnedImage, readDimensions, renderImage, RenderResult } from "@/server/pages/layoutService";
+import { loadOriginal, OwnedImage, readDimensions, renderImage, RenderResult, saveLayout } from "@/server/pages/layoutService";
 import { AiSettings, TranslationSettings, UsageBreakdown, UsageMetadata } from "@/types";
 import { calculateUsageCost } from "@/utils/cost";
 import { and, desc, eq, isNotNull, lt } from "drizzle-orm";
-import { DetectedRegion, readBlocks } from "./read";
-import { StoryPage, TranslationContext, translateItems } from "./translate";
+import { DetectedRegion, readBlocks, ReadBlocksResult } from "./read";
+import { translateRegions, translateWithFit } from "./fit";
+import { compactStatus, countAttention } from "./regionStatus";
+import { shortenItems, StoryPage, TranslationContext } from "./translate";
+
+export { compactStatus, countAttention, translateRegions };
 
 /**
  * The page pipeline:
@@ -22,6 +27,14 @@ import { StoryPage, TranslationContext, translateItems } from "./translate";
  *
  * Coordinates only ever come from pixels; models only supply text. The
  * provider behind each model stage is whatever the user configured.
+ *
+ * Translation is told how much room each balloon has, and lines that still
+ * do not fit get one request for shorter versions (see ./fit).
+ *
+ * The reading is saved before translation starts (meta.progress "read"), so a
+ * failed translation does not throw away a paid reading: the next run starts
+ * at translation. Refused or unreadable lines are flagged per region
+ * (`region.status`) and the page still completes.
  */
 
 export interface PageSettings {
@@ -92,8 +105,8 @@ export const mergeWithLocked = (existing: PageLayout | null, detected: Region[])
 };
 
 export const regionsFromReading = (detected: DetectedRegion[], pageLanguage?: string): Region[] =>
-  detected.map((item, index) =>
-    createRegion({
+  detected.map((item, index) => ({
+    ...createRegion({
       id: `r_${index + 1}`,
       kind: item.kind,
       order: item.order ?? index,
@@ -107,7 +120,8 @@ export const regionsFromReading = (detected: DetectedRegion[], pageLanguage?: st
       speaker: item.speaker,
       pageLanguage,
     }),
-  );
+    status: compactStatus({ reading: item.reading, note: item.note }),
+  }));
 
 const STORY_PAGES = 2;
 const STORY_LINES_PER_PAGE = 40;
@@ -115,8 +129,10 @@ const STORY_LINE_CHARS = 240;
 
 /**
  * The translated pages right before this one in the series, oldest first,
- * so names, forms of address and the running scene carry across pages.
- * Pages translated in parallel with this one are not there yet.
+ * so names and forms of address carry across pages. Only their lines: the
+ * earlier scene descriptions added little and were the part providers
+ * objected to most. Pages translated in parallel with this one are not there
+ * yet.
  */
 export const loadStoryContext = async (image: Pick<OwnedImage, "id" | "seriesId" | "sequenceNumber">): Promise<StoryPage[]> => {
   const rows = await db
@@ -136,7 +152,6 @@ export const loadStoryContext = async (image: Pick<OwnedImage, "id" | "seriesId"
     .map((row) => pageLayoutSchema.safeParse(row.layout))
     .filter((parsed) => parsed.success)
     .map(({ data }) => ({
-      scene: data!.meta.scene,
       lines: data!.regions
         .filter((region) => region.kind !== "sfx" && region.sourceText.trim() && region.translatedText.trim())
         .slice(0, STORY_LINES_PER_PAGE)
@@ -149,36 +164,11 @@ export const loadStoryContext = async (image: Pick<OwnedImage, "id" | "seriesId"
     .reverse();
 };
 
-/** Translates every unlocked region that has source text. */
-export const translateRegions = async ({
-  settings,
-  context,
-  regions,
-  usage,
-}: {
-  settings: PageSettings;
-  context?: TranslationContext;
-  regions: Region[];
-  usage: UsageBreakdown[];
-}) => {
-  const items = regions
-    .filter((region) => !region.locked && region.sourceText.trim())
-    .map((region) => ({ id: region.id, kind: region.kind, text: region.sourceText, speaker: region.speaker }));
-  const { translations, model, fallbackUsed } = await translateItems({
-    ai: settings.ai,
-    targetLanguage: settings.targetLanguage,
-    customInstructions: settings.customInstructions,
-    context,
-    items,
-    usage,
-  });
-  return {
-    model,
-    fallbackUsed,
-    regions: regions.map((region) =>
-      translations.has(region.id) ? { ...region, translatedText: translations.get(region.id)! } : region,
-    ),
-  };
+/** The stored layout as it is now: a retry in the same job must see the reading it saved. */
+const loadStoredLayout = async (imageId: string) => {
+  const [row] = await db.select({ layout: images.layout }).from(images).where(eq(images.id, imageId)).limit(1);
+  const parsed = row?.layout ? pageLayoutSchema.safeParse(row.layout) : null;
+  return parsed?.success ? parsed.data : null;
 };
 
 const providerName = (ai: AiSettings, providerId: string) =>
@@ -199,40 +189,120 @@ export const translatePage = async ({
   const original = await loadOriginal(image);
   const { width, height } = await readDimensions(original);
   const usage: UsageBreakdown[] = [];
+  // One budget of extra calls for the whole page, reading and translation.
+  const budget = createCallBudget();
+  const existingLayout = await loadStoredLayout(image.id);
+  // Only an explicit "read" marker resumes; a completed page is read again.
+  const resumed = existingLayout?.meta.progress === "read" ? existingLayout : null;
 
-  const detection = await detectTextBlocks(original);
-  const reading =
-    detection.blocks.length > 0
-      ? await readBlocks({ ai: settings.ai, original, width, height, blocks: detection.blocks, usage })
-      : { regions: [] as DetectedRegion[], sourceLanguage: undefined, scene: undefined, model: settings.ai.reader.model, fallbackUsed: false };
+  let regions: Region[];
+  let scene: string | undefined;
+  let readingMeta: PageLayout["meta"]["reading"];
+  let detection: { durationMs?: number } = {};
+  let reading: Pick<ReadBlocksResult, "model" | "fallbackUsed" | "sourceLanguage">;
+  if (resumed) {
+    regions = resumed.regions;
+    scene = resumed.meta.scene;
+    readingMeta = resumed.meta.reading;
+    reading = {
+      model: readingMeta?.model || settings.ai.reader.model,
+      fallbackUsed: !!readingMeta?.fallbackUsed,
+      sourceLanguage: readingMeta?.sourceLanguage,
+    };
+  } else {
+    const detected = await detectTextBlocks(original);
+    detection = { durationMs: detected.durationMs };
+    const read =
+      detected.blocks.length > 0
+        ? await readBlocks({
+            ai: settings.ai,
+            original,
+            width,
+            height,
+            blocks: detected.blocks,
+            usage,
+            adult: !!context?.adult,
+            budget,
+          })
+        : null;
+    reading = {
+      model: read?.model || settings.ai.reader.model,
+      fallbackUsed: !!read?.fallbackUsed,
+      sourceLanguage: read?.sourceLanguage,
+    };
+    // Adult pages are read from crops only and have no scene.
+    scene = read?.scene;
+    readingMeta = {
+      model: reading.model,
+      fallbackUsed: reading.fallbackUsed || undefined,
+      sourceLanguage: read?.sourceLanguage,
+      blocks: detected.blocks.length,
+      notText: read?.notText || 0,
+      unread: read?.unread || 0,
+      cropsOnly: read?.cropsOnly || undefined,
+    };
+    regions = mergeWithLocked(existingLayout, regionsFromReading(read?.regions || [], read?.sourceLanguage));
+  }
 
   await checkpoint(hooks, "translating");
-  const existing = image.layout ? pageLayoutSchema.safeParse(image.layout) : null;
-  const existingLayout = existing?.success ? existing.data : null;
-  const regions = mergeWithLocked(existingLayout, regionsFromReading(reading.regions, reading.sourceLanguage));
-  const scene = reading.scene;
-  const translated = await translateRegions({
-    settings,
-    context: {
-      ...context,
-      sourceLanguage: reading.sourceLanguage || context?.sourceLanguage,
-      scene,
-      story: context?.story ?? (await loadStoryContext(image)),
-    },
-    regions,
-    usage,
-  });
-
-  const layout = createLayout(width, height, translated.regions, {
-    source: "ai",
+  const base = {
+    source: "ai" as const,
     detector: `ppocr-det+${reading.model}`,
     targetLanguage: settings.targetLanguage,
     scene,
     createdAt: existingLayout?.meta.createdAt,
+    reading: readingMeta,
+  };
+  // Keep the paid reading before the translation call can fail. The page's
+  // rendered image and status stay as they are until the render.
+  const translatable = regions.some((region) => !region.locked && region.sourceText.trim());
+  // A page that is already translated keeps its layout until the new one is
+  // complete: a failed re-translation must not leave the editor with a bare
+  // reading under the old rendered image.
+  const alreadyTranslated = !!existingLayout?.regions.some((region) => region.translatedText.trim());
+  if (!resumed && translatable && !alreadyTranslated) {
+    await saveLayout(image.id, createLayout(width, height, regions, { ...base, progress: "read" }));
+  }
+
+  const translationContext: TranslationContext = {
+    ...context,
+    sourceLanguage: reading.sourceLanguage || context?.sourceLanguage,
+    scene,
+    story: context?.story ?? (await loadStoryContext(image)),
+  };
+  const pending = resumed
+    ? {
+        ...resumed,
+        regions,
+        meta: { ...resumed.meta, targetLanguage: settings.targetLanguage, progress: "translated" as const },
+      }
+    : createLayout(width, height, regions, { ...base, progress: "translated" });
+  // Budgets from the balloons, then one shorten round for lines that do not
+  // fit; both draw extra calls from the page's budget.
+  const translated = await translateWithFit({
+    original,
+    layout: pending,
+    translate: (budgets) => translateRegions({ settings, context: translationContext, regions, usage, budget, budgets }),
+    shorten: async (items) =>
+      // A job cancelled meanwhile makes no further paid call; the render
+      // checkpoint below then aborts.
+      hooks?.shouldContinue && !(await hooks.shouldContinue())
+        ? null
+        : shortenItems({
+            ai: settings.ai,
+            targetLanguage: settings.targetLanguage,
+            customInstructions: settings.customInstructions,
+            context: translationContext,
+            items,
+            usage,
+            budget,
+          }),
   });
+  const layout = translated.layout;
 
   await checkpoint(hooks, "rendering");
-  const render = await renderImage(image, layout, { apply: true, original });
+  // The masks found while fitting are reused: the render does not search again.
+  const render = await renderImage(image, layout, { apply: true, original, resolutions: translated.resolutions });
 
   const result = combineUsage(usage, translated.model, reading.fallbackUsed);
   result.processing = {
@@ -242,7 +312,7 @@ export const translatePage = async ({
       provider: "ppocr-det",
       model: "ppocr-v4-det",
       durationMs: detection.durationMs,
-      regions: reading.regions.length,
+      regions: layout.regions.filter((region) => region.sourceText.trim()).length,
     },
     reading: {
       provider: providerName(settings.ai, reading.fallbackUsed && settings.ai.readerFallback ? settings.ai.readerFallback.providerId : settings.ai.reader.providerId),
@@ -260,6 +330,7 @@ export const translatePage = async ({
       inputMode: "text",
       fallbackUsed: translated.fallbackUsed,
     },
+    attention: countAttention(render.layout.regions),
     completedAt: new Date().toISOString(),
   };
   const cost = calculateUsageCost(result);

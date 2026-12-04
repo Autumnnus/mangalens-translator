@@ -1,4 +1,5 @@
 import { parseOpenAiQuota, parseRateLimitHeaders, parseResetMs } from "./limits";
+import { isContentFilterError, isRefusalText } from "./refusal";
 import { ModelCallError, ModelRequest, ModelResponse, parseJsonAnswer, ProviderEndpoint } from "./types";
 
 /**
@@ -53,12 +54,20 @@ export const callOpenAiCompatible = async (
       // keep raw text
     }
     const quota = parseOpenAiQuota(response.status, `${message} ${raw.slice(0, 1000)}`, endpoint.preset, limits, retryAfterMs);
-    throw new ModelCallError(`${response.status}: ${message}`, {
-      status: response.status,
-      retryAfterMs: retryAfterMs && retryAfterMs > 0 ? retryAfterMs : undefined,
-      quota,
-      limits,
-    });
+    // Azure, DashScope, Zhipu and OpenRouter report their content filters as
+    // ordinary 400/403 errors; only the body says it was a refusal.
+    const blocked =
+      !quota && response.status !== 429 && response.status < 500 && isContentFilterError(`${message} ${raw.slice(0, 2000)}`);
+    throw new ModelCallError(
+      blocked ? `The provider refused this request (content filter, ${response.status}): ${message}` : `${response.status}: ${message}`,
+      {
+        status: response.status,
+        retryAfterMs: retryAfterMs && retryAfterMs > 0 ? retryAfterMs : undefined,
+        quota,
+        limits,
+        blocked: blocked || undefined,
+      },
+    );
   }
   const data = JSON.parse(raw) as {
     choices?: { message?: { content?: string | { text?: string }[] }; finish_reason?: string }[];
@@ -89,6 +98,14 @@ export const callOpenAiCompatible = async (
   try {
     return { json: parseJsonAnswer(text), usage, limits };
   } catch (error) {
+    // A prose apology instead of JSON is a refusal, not a broken answer.
+    if (choice?.finish_reason === "content_filter" || isRefusalText(text)) {
+      throw new ModelCallError(`The model refused this request: ${text.replace(/\s+/g, " ").trim().slice(0, 200)}`, {
+        usage,
+        limits,
+        blocked: true,
+      });
+    }
     throw new ModelCallError(error instanceof Error ? error.message : String(error), { usage, limits });
   }
 };

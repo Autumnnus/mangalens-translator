@@ -55,6 +55,12 @@ export interface ProcessingMetadata {
     inputMode: "image" | "text";
     fallbackUsed: boolean;
   };
+  /**
+   * Regions this run could not finish, counted when the page completed:
+   * unread (no text came back), refused or failed (no translation), mt
+   * (machine translation fallback). Absent when everything went through.
+   */
+  attention?: { unread: number; refused: number; failed: number; mt: number };
   completedAt: string;
 }
 
@@ -181,6 +187,15 @@ export interface AiSettings {
   readerFallback?: AiModelChoice;
   /** Tried when the translator keeps failing. */
   translatorFallback?: AiModelChoice;
+  /** Machine translation for lines every model refused or failed. */
+  mt?: AiMtSettings;
+}
+
+/** DeepL as the last resort for single lines; free keys end in ":fx". */
+export interface AiMtSettings {
+  provider: "deepl";
+  apiKey: string;
+  enabled: boolean;
 }
 
 export interface TranslationSettings {

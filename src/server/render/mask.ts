@@ -1197,6 +1197,171 @@ export const fillPolygon = (image: RawImage, points: Point[], color: string) => 
   }
 };
 
+/** Scanline spans of a polygon, the same pixels `fillPolygon` paints. */
+const polygonRowSpans = (image: RawImage, points: Point[], y: number): [number, number][] => {
+  const scan = y + 0.5;
+  const xs: number[] = [];
+  for (let i = 0; i < points.length; i += 1) {
+    const [x1, py1] = points[i];
+    const [x2, py2] = points[(i + 1) % points.length];
+    if (py1 === py2) continue;
+    const inRange = py1 < py2 ? scan >= py1 && scan < py2 : scan >= py2 && scan < py1;
+    if (!inRange) continue;
+    xs.push(x1 + ((scan - py1) * (x2 - x1)) / (py2 - py1));
+  }
+  xs.sort((a, b) => a - b);
+  const spans: [number, number][] = [];
+  for (let i = 0; i + 1 < xs.length; i += 2) {
+    spans.push([clamp(Math.round(xs[i]), 0, image.width), clamp(Math.round(xs[i + 1]), 0, image.width)]);
+  }
+  return spans;
+};
+
+/**
+ * Paints a found interior without painting what crosses it. The polygon is
+ * a row hull of the flood (it has to be, to cover the glyphs, which are holes
+ * in the flood), so artwork reaching into the balloon between two interior
+ * pixels of a row (a hand, hair, a neighbouring balloon's outline, hatching
+ * past a dashed outline) lies inside it too. The rule that separates them:
+ *
+ * - inside `protect` (the glyph area) everything is painted;
+ * - elsewhere, pixels that look like the paper are painted, and so is any
+ *   clearly different shape enclosed by paper (lettering, specks);
+ * - a clearly different shape joined to what lies outside the polygon is
+ *   artwork and keeps its pixels, with its one-pixel anti-aliased fringe.
+ *
+ * "Clearly different" is the flood's own interior test (RGB distance 60,
+ * luminance 52), so everything the flood would have walked through is paint.
+ * Returns the number of pixels kept.
+ */
+export const fillPolygonPreservingArtwork = (
+  image: RawImage,
+  points: Point[],
+  color: string,
+  protect: Box,
+) => {
+  const rgb = hexToRgb(color);
+  const fillLuma = luminance(rgb[0], rgb[1], rgb[2]);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of points) {
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+  }
+  const x0 = clamp(Math.floor(minX), 0, image.width - 1);
+  const x1 = clamp(Math.ceil(maxX) + 1, x0 + 1, image.width);
+  const y0 = clamp(Math.floor(minY), 0, image.height - 1);
+  const y1 = clamp(Math.ceil(maxY) + 1, y0 + 1, image.height);
+  const width = x1 - x0;
+  const height = y1 - y0;
+  // 1 = inside the polygon, 2 = inside and clearly not paper.
+  const cells = new Uint8Array(width * height);
+  const distance = (offset: number) =>
+    Math.sqrt(
+      (image.data[offset] - rgb[0]) ** 2 + (image.data[offset + 1] - rgb[1]) ** 2 + (image.data[offset + 2] - rgb[2]) ** 2,
+    );
+  for (let y = y0; y < y1; y += 1) {
+    for (const [left, right] of polygonRowSpans(image, points, y)) {
+      for (let x = Math.max(left, x0); x < Math.min(right, x1); x += 1) {
+        const offset = (y * image.width + x) * image.channels;
+        const value = luminance(image.data[offset], image.data[offset + 1], image.data[offset + 2]);
+        const distinct = distance(offset) > 60 || Math.abs(value - fillLuma) > 52;
+        cells[(y - y0) * width + (x - x0)] = distinct ? 2 : 1;
+      }
+    }
+  }
+  const px0 = Math.floor(protect.x) - x0;
+  const py0 = Math.floor(protect.y) - y0;
+  const px1 = Math.ceil(protect.x + protect.w) - x0;
+  const py1 = Math.ceil(protect.y + protect.h) - y0;
+  const protectedCell = (x: number, y: number) => x >= px0 && x < px1 && y >= py0 && y < py1;
+
+  // Distinct components (8-connected, so thin diagonal strokes stay whole)
+  // that reach a pixel outside the polygon are artwork.
+  const keep = new Uint8Array(width * height);
+  const seen = new Uint8Array(width * height);
+  const queue = new Int32Array(width * height);
+  for (let start = 0; start < cells.length; start += 1) {
+    if (cells[start] !== 2 || seen[start]) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    seen[start] = 1;
+    let joined = false;
+    while (head < tail) {
+      const index = queue[head++];
+      const x = index % width;
+      const y = (index - x) / width;
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          if (!dx && !dy) continue;
+          const nx = x + dx;
+          const ny = y + dy;
+          const gx = x0 + nx;
+          const gy = y0 + ny;
+          if (gx < 0 || gy < 0 || gx >= image.width || gy >= image.height) continue;
+          const inBox = nx >= 0 && ny >= 0 && nx < width && ny < height;
+          const next = ny * width + nx;
+          if (!inBox || cells[next] === 0) {
+            // Outside the polygon: joined only if something is drawn there.
+            const offset = (gy * image.width + gx) * image.channels;
+            const value = luminance(image.data[offset], image.data[offset + 1], image.data[offset + 2]);
+            if (distance(offset) > 60 || Math.abs(value - fillLuma) > 52) joined = true;
+            continue;
+          }
+          if (cells[next] === 2 && !seen[next]) {
+            seen[next] = 1;
+            queue[tail++] = next;
+          }
+        }
+      }
+    }
+    if (!joined) continue;
+    for (let i = 0; i < tail; i += 1) keep[queue[i]] = 1;
+  }
+  // The anti-aliased edge of kept artwork stays with it.
+  const fringe: number[] = [];
+  for (let index = 0; index < keep.length; index += 1) {
+    if (!keep[index]) continue;
+    const x = index % width;
+    const y = (index - x) / width;
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        const nx = x + dx;
+        const ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        const next = ny * width + nx;
+        if (cells[next] !== 1 || keep[next]) continue;
+        const offset = ((y0 + ny) * image.width + x0 + nx) * image.channels;
+        if (distance(offset) > 24) fringe.push(next);
+      }
+    }
+  }
+  for (const index of fringe) keep[index] = 1;
+
+  let kept = 0;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = y * width + x;
+      if (!cells[index]) continue;
+      if (keep[index] && !protectedCell(x, y)) {
+        kept += 1;
+        continue;
+      }
+      const offset = ((y0 + y) * image.width + x0 + x) * image.channels;
+      image.data[offset] = rgb[0];
+      image.data[offset + 1] = rgb[1];
+      image.data[offset + 2] = rgb[2];
+      if (image.channels === 4) image.data[offset + 3] = 255;
+    }
+  }
+  return kept;
+};
+
 export const fillEllipse = (image: RawImage, box: Box, color: string) => {
   const rgb = hexToRgb(color);
   const cx = box.x + box.w / 2;

@@ -49,7 +49,8 @@ export const resolveAiSettings = (stored: Partial<TranslationSettings> = {}): Ai
         : undefined;
   }
   const translatorFallback = valid(saved?.translatorFallback) ? saved!.translatorFallback : undefined;
-  return { providers, reader, translator, readerFallback, translatorFallback };
+  const mt = saved?.mt?.provider === "deepl" ? saved.mt : undefined;
+  return { providers, reader, translator, readerFallback, translatorFallback, mt };
 };
 
 /** API keys of a provider; the server's own Gemini key backs the system provider. */

@@ -40,6 +40,13 @@ const patchSchema = z.object({
       translator: choiceSchema,
       readerFallback: choiceSchema.optional(),
       translatorFallback: choiceSchema.optional(),
+      mt: z
+        .object({
+          provider: z.literal("deepl"),
+          apiKey: z.string().trim().max(200),
+          enabled: z.boolean(),
+        })
+        .optional(),
     })
     .optional(),
 });
