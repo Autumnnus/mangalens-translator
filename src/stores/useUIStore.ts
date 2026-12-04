@@ -15,10 +15,14 @@ interface UIState {
   currentImageIndex: number;
   editorPage: number;
   selectedImage: ProcessedImage | null; // For modal view
+  /** Page shown in the viewer last; stays set after the viewer closes. */
+  lastViewedImageId: string | null;
   /** Page whose layout is open in the editor. */
   layoutEditorImage: ProcessedImage | null;
   /** Series whose migration panel is open. */
   migrationSeriesId: string | null;
+  /** Series whose quick preview was opened last, marked in the sidebar tree. */
+  lastPreviewedSeriesId: string | null;
   categoryInitialParentId: string | null;
   toasts: ToastMessage[];
 
@@ -44,6 +48,7 @@ interface UIState {
   closeLayoutEditor: () => void;
   openMigration: (seriesId: string) => void;
   closeMigration: () => void;
+  setLastPreviewedSeriesId: (id: string | null) => void;
 
   openConfirmModal: (config: ConfirmConfig) => void;
   closeConfirmModal: () => void;
@@ -75,8 +80,10 @@ export const useUIStore = create<UIState>((set) => ({
   currentImageIndex: 0,
   editorPage: 1,
   selectedImage: null,
+  lastViewedImageId: null,
   layoutEditorImage: null,
   migrationSeriesId: null,
+  lastPreviewedSeriesId: null,
   categoryInitialParentId: null,
   toasts: [],
 
@@ -111,11 +118,13 @@ export const useUIStore = create<UIState>((set) => ({
   setDefaultCategoryId: (id) => set({ defaultCategoryId: id }),
   setCurrentImageIndex: (index) => set({ currentImageIndex: index }),
   setEditorPage: (page) => set({ editorPage: page }),
-  setSelectedImage: (image) => set({ selectedImage: image }),
+  setSelectedImage: (image) =>
+    set(image ? { selectedImage: image, lastViewedImageId: image.id } : { selectedImage: null }),
   openLayoutEditor: (image) => set({ layoutEditorImage: image }),
   closeLayoutEditor: () => set({ layoutEditorImage: null }),
   openMigration: (seriesId) => set({ migrationSeriesId: seriesId }),
   closeMigration: () => set({ migrationSeriesId: null }),
+  setLastPreviewedSeriesId: (id) => set({ lastPreviewedSeriesId: id }),
 
   openConfirmModal: (config) =>
     set({ confirmConfig: { ...config, isOpen: true } }),

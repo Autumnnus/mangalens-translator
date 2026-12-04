@@ -161,7 +161,12 @@ export default function UiGalleryPage() {
     status: describePageStatus(image, jobs.get(image.id)),
     isSelected: selected.has(image.id),
     onToggleSelect: () => toggle(image.id),
-    onOpen: () => showToast(`Open ${image.fileName}`, "info", 2500),
+    onOpen: () => {
+      // Open and close at once: leaves the "last viewed" ring on this page.
+      useUIStore.getState().setSelectedImage(image);
+      useUIStore.getState().setSelectedImage(null);
+      showToast(`Open ${image.fileName}`, "info", 2500);
+    },
     onOpenEditor: () => showToast("Open layout editor", "info", 2500),
     onTranslate: () => showToast(`${image.fileName}: queued.`, "success", 2500),
     onCancel: () => showToast(`${image.fileName}: cancelled.`, "info", 2500),

@@ -134,7 +134,7 @@ const Modal: React.FC<ModalProps> = ({
         aria-describedby={description ? descriptionId : undefined}
         tabIndex={-1}
         className={cn(
-          "relative flex max-h-[calc(100vh-2rem)] w-full flex-col rounded-panel border border-line bg-page shadow-pop outline-none animate-pop-in",
+          "relative flex max-h-[calc(100dvh-2rem)] w-full flex-col rounded-panel border border-line bg-page shadow-pop outline-none animate-pop-in",
           sizes[size],
           className,
         )}

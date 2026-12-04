@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useSeriesImagesQuery } from "../../hooks/useSeriesQueries";
+import { useUIStore } from "../../stores/useUIStore";
 import { ProcessedImage } from "../../types";
 import { cn } from "../../utils/cn";
 import { resolveImageUrl } from "../../utils/url";
@@ -53,6 +54,9 @@ const SeriesIcon: React.FC<SeriesIconProps> = ({
   const [isExpanded, setIsExpanded] = useState(false);
   const [activePreviewIndex, setActivePreviewIndex] = useState(0);
   const touchStartX = useRef<number | null>(null);
+  // After the preview closes, the tree shows which series it belonged to.
+  const lastPreviewed = useUIStore((state) => state.lastPreviewedSeriesId === seriesId);
+  const setLastPreviewedSeriesId = useUIStore((state) => state.setLastPreviewedSeriesId);
 
   const { data: fullSeriesImages, isLoading: isLoadingFullSeries } =
     useSeriesImagesQuery(seriesId, isExpanded);
@@ -109,6 +113,7 @@ const SeriesIcon: React.FC<SeriesIconProps> = ({
 
   const openPreview = () => {
     setActivePreviewIndex(0);
+    setLastPreviewedSeriesId(seriesId);
     setIsExpanded(true);
   };
 
@@ -121,7 +126,11 @@ const SeriesIcon: React.FC<SeriesIconProps> = ({
     <>
       <button
         type="button"
-        className="group/icon relative h-9 w-9 shrink-0 rounded-control text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-action"
+        className={cn(
+          "group/icon relative h-9 w-9 shrink-0 rounded-control text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-action",
+          lastPreviewed && "ring-2 ring-action ring-offset-2 ring-offset-page",
+        )}
+        data-last-previewed={lastPreviewed || undefined}
         onClick={(event) => {
           event.stopPropagation();
           openPreview();
@@ -170,6 +179,10 @@ const SeriesIcon: React.FC<SeriesIconProps> = ({
           <main
             className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden p-4 sm:p-8"
             style={{ touchAction: "pan-y" }}
+            // The dark ground around the page reads as "outside": a click there closes.
+            onClick={(event) => {
+              if (event.target === event.currentTarget) setIsExpanded(false);
+            }}
             onTouchStart={(event) => {
               touchStartX.current = event.changedTouches[0]?.clientX ?? null;
             }}

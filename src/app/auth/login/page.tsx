@@ -35,7 +35,7 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="screentone flex min-h-screen items-center justify-center bg-paper p-4 text-ink">
+    <div className="screentone flex min-h-dvh items-center justify-center bg-paper p-4 text-ink">
       <div className="w-full max-w-sm rounded-panel border border-line bg-page p-8 shadow-pop animate-pop-in">
         <div className="flex flex-col gap-1">
           <div className="flex items-center gap-2">

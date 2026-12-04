@@ -11,6 +11,7 @@ import {
   Zap,
 } from "lucide-react";
 import React from "react";
+import { LAST_VIEWED_RING, useLastViewed } from "../../hooks/useLastViewed";
 import { ProcessedImage } from "../../types";
 import { cn } from "../../utils/cn";
 import type { PageStatusView } from "../../utils/stages";
@@ -55,11 +56,18 @@ const ListViewItem: React.FC<ListViewItemProps> = ({
   readOnly = false,
 }) => {
   const attention = status.active ? null : pageAttention(image);
+  const { ref: rowRef, lastViewed } = useLastViewed<HTMLLIElement>(image.id);
+  const pageNumber = `p.${String(image.sequenceNumber).padStart(3, "0")}`;
+  const translateLabel =
+    image.status === "completed" ? "Re-translate" : status.tone === "danger" ? "Retry" : "Translate";
   return (
     <li
+      ref={rowRef}
+      data-last-viewed={lastViewed || undefined}
       className={cn(
-        "flex items-center gap-3 rounded-panel border bg-page px-2 py-1.5 transition-colors duration-120",
+        "flex scroll-mt-20 items-center gap-2 rounded-panel border bg-page px-2 py-1.5 transition-colors duration-120 sm:gap-3",
         isSelected ? "border-action" : "border-line hover:border-ink-3",
+        lastViewed && LAST_VIEWED_RING,
       )}
     >
       {onToggleSelect && (
@@ -88,12 +96,17 @@ const ListViewItem: React.FC<ListViewItemProps> = ({
         />
       </button>
 
-      <Mono className="w-12 shrink-0 text-xs text-ink-3">
-        p.{String(image.sequenceNumber).padStart(3, "0")}
-      </Mono>
+      <Mono className="hidden w-12 shrink-0 text-xs text-ink-3 sm:block">{pageNumber}</Mono>
 
-      <span className="min-w-0 flex-1 truncate text-sm text-ink" title={image.fileName}>
-        {image.fileName}
+      <span className="flex min-w-0 flex-1 flex-col gap-1">
+        <span className="truncate text-sm text-ink" title={image.fileName}>
+          {image.fileName}
+        </span>
+        {/* A phone has no room for the wide columns: page number and stages go under the name. */}
+        <span className="flex items-center gap-2 sm:hidden">
+          <Mono className="text-xs text-ink-3">{pageNumber}</Mono>
+          <StageBar stages={status.stages} size="sm" label={status.label} className="w-16" />
+        </span>
       </span>
 
       {attention && attention.open > 0 && (
@@ -104,7 +117,9 @@ const ListViewItem: React.FC<ListViewItemProps> = ({
         </span>
       )}
 
-      <StageBar stages={status.stages} size="sm" label={status.label} className="w-20 shrink-0" />
+      <span className="hidden shrink-0 sm:block">
+        <StageBar stages={status.stages} size="sm" label={status.label} className="w-20" />
+      </span>
 
       <span
         className={cn("hidden w-32 shrink-0 truncate text-xs sm:block", toneText[status.tone])}
@@ -120,8 +135,8 @@ const ListViewItem: React.FC<ListViewItemProps> = ({
       {!readOnly && (
         <div className="flex shrink-0 items-center gap-1">
           {status.active ? (
-            <Button size="sm" icon={<X />} onClick={onCancel}>
-              Cancel
+            <Button size="sm" icon={<X />} onClick={onCancel} aria-label="Cancel" title="Cancel">
+              <span className="hidden sm:inline">Cancel</span>
             </Button>
           ) : (
             <Button
@@ -129,12 +144,10 @@ const ListViewItem: React.FC<ListViewItemProps> = ({
               variant={image.status === "completed" ? "ghost" : "primary"}
               icon={<Zap />}
               onClick={onTranslate}
+              aria-label={translateLabel}
+              title={translateLabel}
             >
-              {image.status === "completed"
-                ? "Re-translate"
-                : status.tone === "danger"
-                  ? "Retry"
-                  : "Translate"}
+              <span className="hidden sm:inline">{translateLabel}</span>
             </Button>
           )}
           <IconButton

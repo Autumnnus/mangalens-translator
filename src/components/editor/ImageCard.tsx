@@ -14,6 +14,7 @@ import {
   Zap,
 } from "lucide-react";
 import React from "react";
+import { LAST_VIEWED_RING, useLastViewed } from "../../hooks/useLastViewed";
 import { ProcessedImage } from "../../types";
 import { cn } from "../../utils/cn";
 import type { PageStatusView } from "../../utils/stages";
@@ -200,6 +201,7 @@ const ImageCard: React.FC<Props> = ({
   };
 
   const attention = status.active ? null : pageAttention(image);
+  const { ref: cardRef, lastViewed } = useLastViewed<HTMLLIElement>(image.id);
 
   const translateLabel =
     image.status === "completed"
@@ -210,9 +212,12 @@ const ImageCard: React.FC<Props> = ({
 
   return (
     <li
+      ref={cardRef}
+      data-last-viewed={lastViewed || undefined}
       className={cn(
-        "group/card flex flex-col overflow-hidden rounded-panel border bg-page transition-colors duration-120",
+        "group/card flex scroll-mt-20 flex-col overflow-hidden rounded-panel border bg-page transition-colors duration-120",
         isSelected ? "border-action" : "border-line hover:border-ink-3",
+        lastViewed && LAST_VIEWED_RING,
       )}
     >
       <div className="relative aspect-[2/3] bg-page-2">
