@@ -7,9 +7,6 @@ export async function register() {
   if (!process.env.DATABASE_URL) return;
   const { ensureAiCallsTable } = await import("@/server/usage/ledger");
   void ensureAiCallsTable();
-  const { pumpPageJobs, startPageJobScheduler, sweepStalePageJobs } = await import("@/server/jobs/pageJobs");
-  startPageJobScheduler(async () => {
-    await sweepStalePageJobs();
-    await pumpPageJobs();
-  });
+  const { startPageJobScheduler } = await import("@/server/jobs/pageJobs");
+  startPageJobScheduler();
 }

@@ -29,6 +29,56 @@ const all = (state: StageState): PageStages => ({
   render: state,
 });
 
+/** The view of a queued or running job; null for a finished one. */
+const describeActiveJob = (job: PageJobSummary): PageStatusView | null => {
+  if (!ACTIVE_STAGES.has(job.stage)) return null;
+  if (job.provider === "migration") {
+    return {
+      stages: { detect: "done", translate: "done", render: "running" },
+      label: "Migrating",
+      tone: "accent",
+      active: true,
+      error: job.error,
+    };
+  }
+  switch (job.stage) {
+    case "queued":
+      return {
+        stages: all("queued"),
+        // Back in the queue after busy models; the error says until when.
+        label: job.error?.startsWith("Waiting for the models") ? "Waiting" : "Queued",
+        tone: "warn",
+        active: true,
+        error: job.error,
+      };
+    case "detecting":
+      return {
+        stages: { detect: "running", translate: "idle", render: "idle" },
+        label: job.provider === "gemini_batch" ? "Detecting (batch)" : "Detecting",
+        tone: "accent",
+        active: true,
+        error: job.error,
+      };
+    case "translating":
+      return {
+        stages: { detect: "done", translate: "running", render: "idle" },
+        label: "Translating",
+        tone: "accent",
+        active: true,
+        error: job.error,
+      };
+    case "rendering":
+      return {
+        stages: { detect: "done", translate: "done", render: "running" },
+        label: "Rendering",
+        tone: "accent",
+        active: true,
+        error: job.error,
+      };
+  }
+  return null;
+};
+
 /**
  * Turns a page and its newest job into the three-stage view used by cards,
  * list rows and the queue panel. The job wins when it is active or failed;
@@ -38,44 +88,9 @@ export const describePageStatus = (
   image: ProcessedImage,
   job?: PageJobSummary | null,
 ): PageStatusView => {
-  if (job && ACTIVE_STAGES.has(job.stage)) {
-    if (job.provider === "migration") {
-      return {
-        stages: { detect: "done", translate: "done", render: "running" },
-        label: "Migrating",
-        tone: "accent",
-        active: true,
-        error: job.error,
-      };
-    }
-    switch (job.stage) {
-      case "queued":
-        return { stages: all("queued"), label: "Queued", tone: "warn", active: true, error: job.error };
-      case "detecting":
-        return {
-          stages: { detect: "running", translate: "idle", render: "idle" },
-          label: job.provider === "gemini_batch" ? "Detecting (batch)" : "Detecting",
-          tone: "accent",
-          active: true,
-          error: job.error,
-        };
-      case "translating":
-        return {
-          stages: { detect: "done", translate: "running", render: "idle" },
-          label: "Translating",
-          tone: "accent",
-          active: true,
-          error: job.error,
-        };
-      case "rendering":
-        return {
-          stages: { detect: "done", translate: "done", render: "running" },
-          label: "Rendering",
-          tone: "accent",
-          active: true,
-          error: job.error,
-        };
-    }
+  if (job) {
+    const active = describeActiveJob(job);
+    if (active) return active;
   }
 
   if (job && job.stage === "failed" && image.status !== "completed") {
@@ -122,4 +137,18 @@ export const JOB_STAGE_LABELS: Record<PageJobSummary["stage"], string> = {
   completed: "Completed",
   failed: "Failed",
   cancelled: "Cancelled",
+};
+
+/** A job on its own (queue view), without the page's own status. */
+export const describeJobStatus = (job: PageJobSummary): PageStatusView => {
+  const active = describeActiveJob(job);
+  if (active) return active;
+  switch (job.stage) {
+    case "completed":
+      return { stages: all("done"), label: "Done", tone: "ok", active: false };
+    case "failed":
+      return { stages: all("failed"), label: "Failed", tone: "danger", active: false, error: job.error };
+    default:
+      return { stages: all("idle"), label: "Cancelled", tone: "neutral", active: false, error: job.error };
+  }
 };

@@ -5,6 +5,8 @@ import EditorToolbar, { PageFilter, ViewMode } from "@/components/editor/EditorT
 import ImageCard from "@/components/editor/ImageCard";
 import ListViewItem from "@/components/editor/ListViewItem";
 import NoImagesState from "@/components/editor/NoImagesState";
+import QueueDialog from "@/components/sidebar/QueueDialog";
+import { QueuePanelView } from "@/components/sidebar/QueuePanel";
 import ToastViewport from "@/components/ToastViewport";
 import {
   Button,
@@ -30,7 +32,7 @@ import {
 } from "@/components/ui";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import { useUIStore } from "@/stores/useUIStore";
-import { PageJobSummary, ProcessedImage } from "@/types";
+import { PageJobSummary, ProcessedImage, QueueJobView, QueueView } from "@/types";
 import { describePageStatus } from "@/utils/stages";
 import {
   Download,
@@ -43,7 +45,7 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useState, useSyncExternalStore } from "react";
 
 /**
  * Development gallery: renders the shared primitives and the editor page
@@ -106,6 +108,68 @@ const makeJob = (
   ...extra,
 });
 
+const makeQueueJob = (
+  page: number,
+  stage: PageJobSummary["stage"],
+  extra: Partial<QueueJobView> = {},
+): QueueJobView => ({
+  ...makeJob(`q-${page}`, stage),
+  id: `queue-job-${page}-${stage}`,
+  seriesId: "series-1",
+  seriesName: "Vagabond",
+  fileName: `vagabond_v12_c104_p${String(page).padStart(3, "0")}.jpg`,
+  pageNumber: page,
+  ...extra,
+});
+
+const inMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+/** Queue states for the sidebar panel and the dialog. */
+const makeQueues = (): Record<string, QueueView> => {
+  const queued = Array.from({ length: 31 }, (_, index) =>
+    makeQueueJob(index + 7, "queued", {
+      position: index + 1,
+      ...(index >= 26
+        ? { seriesId: "series-2", seriesName: "Blade of the Immortal, Vol. 3 (scanlation)", pageNumber: index - 25 }
+        : {}),
+    }),
+  );
+  const running = [makeQueueJob(5, "translating"), makeQueueJob(6, "detecting")];
+  const recent = [
+    makeQueueJob(4, "completed"),
+    makeQueueJob(3, "failed", { error: "Reading: the model refused this page (safety filter). Try another reader model." }),
+    makeQueueJob(2, "completed"),
+    makeQueueJob(9, "cancelled", { seriesId: "series-2", seriesName: "Blade of the Immortal", error: "Cancelled by user" }),
+  ];
+  return {
+    "Running + queued": { state: { paused: false, concurrency: 2 }, running, queued, recent },
+    Paused: { state: { paused: true, concurrency: 2 }, running: running.slice(0, 1), queued: queued.slice(0, 8), recent },
+    "Cooling down": {
+      state: {
+        paused: false,
+        concurrency: 1,
+        cooldown: {
+          until: inMinutes(14),
+          reason: "The models are busy: The model is overloaded. Please try again later. Fallback gemini-2.5-flash also failed: 503",
+        },
+      },
+      running: [],
+      queued: [
+        makeQueueJob(5, "queued", {
+          position: 1,
+          error: "Waiting for the models, retrying in about 4 min: The model is overloaded. Please try again later.",
+        }),
+        ...queued.slice(0, 5).map((job, index) => ({ ...job, position: index + 2 })),
+      ],
+      recent,
+    },
+    "Empty with a failed row": { state: { paused: false, concurrency: 2 }, running: [], queued: [], recent: recent.slice(0, 2) },
+    Empty: { state: { paused: false, concurrency: 2 }, running: [], queued: [], recent: [] },
+  };
+};
+
+const subscribeNoop = () => () => {};
+
 const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
   <section className="flex flex-col gap-3 border-t border-line pt-6">
     <SectionLabel>{title}</SectionLabel>
@@ -122,6 +186,11 @@ export default function UiGalleryPage() {
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
   const [switchOn, setSwitchOn] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set(["img-3"]));
+  const [queues] = useState(makeQueues);
+  // Queue times are formatted in the browser's locale: render them on the client only.
+  const isClient = useSyncExternalStore(subscribeNoop, () => true, () => false);
+  const [queueDialog, setQueueDialog] = useState<string | null>(null);
+  const [toolbarQueue, setToolbarQueue] = useState<"none" | "running" | "paused" | "waiting">("running");
 
   const images = useMemo(
     () => [
@@ -287,11 +356,23 @@ export default function UiGalleryPage() {
           onFilterChange={setFilter}
           viewMode={viewMode}
           onViewModeChange={setViewMode}
-          isProcessingAll={false}
+          isProcessingAll={toolbarQueue !== "none"}
           canTranslateAll
           onTranslateAll={() => showToast("18 pages queued. The server keeps working if you close this tab.", "success", 4000)}
-          batchSize={10}
-          onBatchSizeChange={noop}
+          concurrency={2}
+          onConcurrencyChange={(value) => showToast(`×${value}: pages translated at once.`, "info", 2500)}
+          seriesQueue={
+            toolbarQueue === "none"
+              ? undefined
+              : {
+                  active: 24,
+                  paused: toolbarQueue === "paused",
+                  waitingUntil: toolbarQueue === "waiting" ? inMinutes(12) : undefined,
+                }
+          }
+          onPauseQueue={() => setToolbarQueue("paused")}
+          onResumeQueue={() => setToolbarQueue("running")}
+          onStopSeries={() => setToolbarQueue("none")}
           onUpload={noop}
           isUploading={false}
           migrationCount={4}
@@ -299,6 +380,18 @@ export default function UiGalleryPage() {
           onWipe={() => showToast("Delete all pages", "error", 2500)}
           onSelectPage={() => setSelected(new Set(images.map((image) => image.id)))}
           isViewOnly={false}
+        />
+        <SegmentedControl
+          label="Toolbar queue state"
+          size="sm"
+          value={toolbarQueue}
+          onChange={setToolbarQueue}
+          options={[
+            { value: "none", label: "Idle" },
+            { value: "running", label: "Running" },
+            { value: "paused", label: "Paused" },
+            { value: "waiting", label: "Waiting" },
+          ]}
         />
         <EditorBulkActions
           selectedCount={selected.size}
@@ -313,6 +406,50 @@ export default function UiGalleryPage() {
           onTranslate={noop}
           onDelete={noop}
         />
+      </Section>
+
+      <Section title="Queue panel and dialog">
+        <div className="flex flex-wrap items-start gap-4">
+          {isClient && Object.entries(queues).map(([name, view]) => (
+            <div key={name} className="flex w-[264px] flex-col gap-1">
+              <p className="text-xs text-ink-3">{name}</p>
+              <div className="rounded-panel border border-line bg-page">
+                <QueuePanelView
+                  view={view}
+                  activeSeriesId="series-1"
+                  onOpenDialog={() => setQueueDialog(name)}
+                  onPause={() => showToast("Queue paused.", "info", 2500)}
+                  onResume={() => showToast("Queue resumed.", "info", 2500)}
+                  onCancelAll={() => showToast("Cancel all (confirm dialog in the app).", "error", 2500)}
+                  onCancelJob={(job) => showToast(`${job.fileName}: cancelled.`, "info", 2500)}
+                />
+              </div>
+              <div className="w-14 rounded-panel border border-line bg-page">
+                <QueuePanelView
+                  view={view}
+                  collapsed
+                  onOpenDialog={() => setQueueDialog(name)}
+                  onPause={noop}
+                  onResume={noop}
+                  onCancelAll={noop}
+                  onCancelJob={noop}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+        {queueDialog && queues[queueDialog] && (
+          <QueueDialog
+            open
+            onClose={() => setQueueDialog(null)}
+            view={queues[queueDialog]}
+            activeSeriesId="series-1"
+            onPause={() => showToast("Queue paused.", "info", 2500)}
+            onResume={() => showToast("Queue resumed.", "info", 2500)}
+            onCancelAll={() => showToast("Cancel all (confirm dialog in the app).", "error", 2500)}
+            onCancelJob={(job) => showToast(`${job.fileName}: cancelled.`, "info", 2500)}
+          />
+        )}
       </Section>
 
       <Section title="Page cards">
