@@ -68,6 +68,25 @@ const tracking = new AsyncLocalStorage<ModelCallObserver>();
 /** Reports every model call made inside `fn` to `observer`. */
 export const trackModelCalls = <T>(observer: ModelCallObserver, fn: () => Promise<T>) => tracking.run(observer, fn);
 
+const gate = new AsyncLocalStorage<() => Promise<boolean> | boolean>();
+
+/**
+ * Model calls made inside `fn` stop before their next request once
+ * `shouldContinue` answers false (a cancelled job). Without it a cancelled
+ * page kept retrying for minutes, next to the job that replaced it.
+ */
+export const withCallGate = <T>(shouldContinue: () => Promise<boolean> | boolean, fn: () => Promise<T>) =>
+  gate.run(shouldContinue, fn);
+
+/** The model is out of capacity (503 "high demand", 529 overloaded): every key meets the same wall. */
+const isOverloaded = (failure: ModelCallError) =>
+  failure.status === 503 ||
+  failure.status === 529 ||
+  ((failure.status === undefined || failure.status >= 500) && /high demand|overloaded|UNAVAILABLE/i.test(failure.message));
+
+/** Tries per call against an overloaded model before the fallbacks take over. */
+const OVERLOAD_TRIES = 2;
+
 /** Reports a call made outside `callModel` (machine translation) to the current observer. */
 export const reportModelCall = (event: ModelCallEvent) => tracking.getStore()?.(event);
 
@@ -131,7 +150,12 @@ const callOnce = async (
 
   const maxRounds = 4;
   let lastError: unknown = null;
+  let overloads = 0;
+  const open = gate.getStore();
   for (let round = 0; round < maxRounds; round += 1) {
+    if (open && !(await open())) {
+      throw new ModelCallError("Cancelled", { capped: true });
+    }
     const now = Date.now();
     const valid = keys.filter((key) => (rejectedKeys.get(key) || 0) <= now);
     if (valid.length === 0) {
@@ -220,6 +244,15 @@ const callOnce = async (
         round -= 1; // switching keys is not a retry
         continue;
       }
+      if (isOverloaded(failure)) {
+        // Rotating keys does not help against a model without capacity:
+        // one more try after a short wait, then the fallbacks.
+        overloads += 1;
+        if (overloads >= OVERLOAD_TRIES) throw error;
+        const pause = Date.now() + Math.min(20_000, failure.retryAfterMs || 6_000);
+        for (const other of valid) state.cooldowns.set(slot(other), pause);
+        continue;
+      }
       if (!isRetryable(error)) throw error;
       const wait = failure.retryAfterMs || 4_000 * 2 ** round;
       state.cooldowns.set(slot(key), Date.now() + Math.min(60_000, wait));
@@ -260,28 +293,82 @@ export const callModel = async ({
     return { json: await callOnce(ai, choice, stage, request, usage, budget), model: choice.model, fallbackUsed: false };
   } catch (error) {
     labelStage(error, stage);
+    const failure = error as ModelCallError;
+    if (failure.capped) throw error;
     const sameModel = fallback?.model === choice.model && fallback?.providerId === choice.providerId;
+    const text = (value: unknown) => (value instanceof Error ? value.message : String(value));
+    let last = failure;
+    let message = text(error);
     // A refusal is where a second model helps most: providers filter adult
     // content very differently.
-    if (!fallback || sameModel || (error as ModelCallError).capped) throw error;
-    try {
-      return { json: await callOnce(ai, fallback, stage, request, usage, budget), model: fallback.model, fallbackUsed: true };
-    } catch (fallbackError) {
-      const first = error instanceof Error ? error.message : String(error);
-      const second = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
-      throw new ModelCallError(`${first} Fallback ${fallback.model} also failed: ${second}`, {
-        status: (fallbackError as ModelCallError).status,
-        retryAfterMs: (fallbackError as ModelCallError).retryAfterMs,
-        // Only give up for the day when both models are out of quota.
-        quota:
-          (error as ModelCallError).quota?.scope === "day" && (fallbackError as ModelCallError).quota?.scope === "day"
-            ? (fallbackError as ModelCallError).quota
-            : undefined,
-        // Either refusal counts: the content was refused somewhere, and the
-        // pipeline works around refusals instead of failing the page.
-        blocked: (error as ModelCallError).blocked || (fallbackError as ModelCallError).blocked,
-        capped: (fallbackError as ModelCallError).capped,
-      });
+    if (fallback && !sameModel) {
+      try {
+        return { json: await callOnce(ai, fallback, stage, request, usage, budget), model: fallback.model, fallbackUsed: true };
+      } catch (fallbackError) {
+        last = fallbackError as ModelCallError;
+        message = `${message} Fallback ${fallback.model} also failed: ${text(fallbackError)}`;
+      }
     }
+    // The chosen model is down (overloaded, rate limited, out of quota), not
+    // refusing: its cheaper siblings at the same provider have their own
+    // capacity and quota, so the page can still finish.
+    if (!last.capped && isUnavailable(failure)) {
+      for (const sibling of siblingChoices(ai, choice, stage, fallback)) {
+        try {
+          return { json: await callOnce(ai, sibling, stage, request, usage, budget), model: sibling.model, fallbackUsed: true };
+        } catch (siblingError) {
+          last = siblingError as ModelCallError;
+          message = `${message} ${sibling.model} also failed: ${text(siblingError)}`;
+          if (last.capped) break;
+        }
+      }
+    }
+    if (last === failure) throw error;
+    throw new ModelCallError(message, {
+      status: last.status,
+      retryAfterMs: last.retryAfterMs,
+      // Only give up for the day when every model tried is out of quota.
+      quota: failure.quota?.scope === "day" && last.quota?.scope === "day" ? last.quota : undefined,
+      // Either refusal counts: the content was refused somewhere, and the
+      // pipeline works around refusals instead of failing the page.
+      blocked: failure.blocked || last.blocked,
+      capped: last.capped,
+    });
   }
+};
+
+/** Down rather than unwilling: worth trying another model of the same provider. */
+const isUnavailable = (failure: ModelCallError) => !failure.blocked && (!!failure.quota || isRetryable(failure));
+
+const SIBLING_LIMIT = 2;
+
+/**
+ * Other catalog models of the chosen model's provider that can do the stage
+ * and cost no more than it, dearest first (closest in quality). Unpriced and
+ * hand-typed models have no siblings: nothing is known about them.
+ */
+export const siblingChoices = (
+  ai: AiSettings,
+  choice: AiModelChoice,
+  stage: AiStage,
+  fallback?: AiModelChoice,
+): AiModelChoice[] => {
+  const provider = ai.providers.find((entry) => entry.id === choice.providerId);
+  const preset = provider && presetById(provider.preset);
+  const own = preset?.models.find((model) => model.id === choice.model);
+  if (!preset || !own || own.inputPer1M === undefined || own.outputPer1M === undefined) return [];
+  return preset.models
+    .filter((model) => model.id !== choice.model)
+    .filter((model) => !(fallback?.providerId === choice.providerId && fallback.model === model.id))
+    .filter((model) => stage !== "reading" || model.vision)
+    .filter(
+      (model) =>
+        model.inputPer1M !== undefined &&
+        model.outputPer1M !== undefined &&
+        model.inputPer1M <= own.inputPer1M! &&
+        model.outputPer1M <= own.outputPer1M!,
+    )
+    .sort((a, b) => b.inputPer1M! - a.inputPer1M! || b.outputPer1M! - a.outputPer1M!)
+    .slice(0, SIBLING_LIMIT)
+    .map((model) => ({ providerId: choice.providerId, model: model.id }));
 };

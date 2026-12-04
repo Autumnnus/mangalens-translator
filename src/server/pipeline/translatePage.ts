@@ -7,7 +7,7 @@ import { resolveAiSettings } from "@/server/llm/settings";
 import { createCallBudget } from "@/server/llm/types";
 import { combineUsage } from "@/server/llm/usage";
 import { loadOriginal, OwnedImage, readDimensions, renderImage, RenderResult, saveLayout } from "@/server/pages/layoutService";
-import { AiSettings, TranslationSettings, UsageBreakdown, UsageMetadata } from "@/types";
+import { AiModelChoice, AiSettings, TranslationSettings, UsageBreakdown, UsageMetadata } from "@/types";
 import { calculateUsageCost } from "@/utils/cost";
 import { and, desc, eq, isNotNull, lt } from "drizzle-orm";
 import { DetectedRegion, readBlocks, ReadBlocksResult } from "./read";
@@ -171,6 +171,14 @@ const loadStoredLayout = async (imageId: string) => {
   return parsed?.success ? parsed.data : null;
 };
 
+/**
+ * Provider of the model that answered: the configured fallback when it is
+ * that model, otherwise the main choice's provider (the main model itself or
+ * one of its siblings there).
+ */
+const answeringProvider = (model: string, main: AiModelChoice, fallback?: AiModelChoice) =>
+  model !== main.model && fallback?.model === model ? fallback.providerId : main.providerId;
+
 const providerName = (ai: AiSettings, providerId: string) =>
   ai.providers.find((provider) => provider.id === providerId)?.name || providerId;
 
@@ -315,17 +323,12 @@ export const translatePage = async ({
       regions: layout.regions.filter((region) => region.sourceText.trim()).length,
     },
     reading: {
-      provider: providerName(settings.ai, reading.fallbackUsed && settings.ai.readerFallback ? settings.ai.readerFallback.providerId : settings.ai.reader.providerId),
+      provider: providerName(settings.ai, answeringProvider(reading.model, settings.ai.reader, settings.ai.readerFallback)),
       model: reading.model,
       fallbackUsed: reading.fallbackUsed,
     },
     translation: {
-      provider: providerName(
-        settings.ai,
-        translated.fallbackUsed && settings.ai.translatorFallback
-          ? settings.ai.translatorFallback.providerId
-          : settings.ai.translator.providerId,
-      ),
+      provider: providerName(settings.ai, answeringProvider(translated.model, settings.ai.translator, settings.ai.translatorFallback)),
       model: translated.model,
       inputMode: "text",
       fallbackUsed: translated.fallbackUsed,

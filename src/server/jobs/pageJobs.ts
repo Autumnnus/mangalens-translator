@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { images, pageJobs, series, users } from "@/db/schema";
-import { trackModelCalls } from "@/server/llm/run";
+import { trackModelCalls, withCallGate } from "@/server/llm/run";
 import { aiSettingsProblem } from "@/server/llm/settings";
 import { isRetryable, ModelCallError } from "@/server/llm/types";
 import { combineUsage } from "@/server/llm/usage";
@@ -296,7 +296,11 @@ const executeAiJob = async (jobId: string) => {
       await db.update(pageJobs).set({ attempts: attempt, updatedAt: new Date() }).where(eq(pageJobs.id, job.id));
       const recorder = ledgerRecorder({ userId: job.userId, imageId: image.id, jobId: job.id });
       const completed = await trackModelCalls(recorder.observe, () =>
-        translatePage({ image, settings, context, hooks }),
+        // A cancelled job stops before its next model request, not minutes later.
+        withCallGate(
+          () => isPageJobActive(job.id),
+          () => translatePage({ image, settings, context, hooks }),
+        ),
       ).finally(recorder.flush);
       await completePageJob(job.id, { usage: completed.usage, cost: completed.cost });
       return;
@@ -309,7 +313,7 @@ const executeAiJob = async (jobId: string) => {
         const wait = Math.min(60_000, Math.max(10_000, (error as ModelCallError).retryAfterMs || 20_000));
         await setPageJobStage(job.id, "detecting", {
           attempts: attempt,
-          error: `The AI provider is busy; retrying in ${Math.round(wait / 1000)} s`,
+          error: `Try ${attempt + 1} of ${MAX_ATTEMPTS} in ${Math.round(wait / 1000)} s; the models are busy: ${(error instanceof Error ? error.message : "").slice(0, 160)}`,
         });
         await sleep(wait);
         if (!(await isPageJobActive(job.id))) return;

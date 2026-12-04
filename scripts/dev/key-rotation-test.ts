@@ -8,7 +8,7 @@
  */
 import { createServer } from "node:http";
 import { AddressInfo } from "node:net";
-import { callModel } from "../../src/server/llm/run";
+import { callModel, withCallGate } from "../../src/server/llm/run";
 import { AiSettings, UsageBreakdown } from "../../src/types";
 
 const seen: { key: string; model: string }[] = [];
@@ -24,6 +24,9 @@ const server = createServer((req, res) => {
       res.end(JSON.stringify(body));
     };
     if (key.startsWith("bad")) return send(401, { error: { message: "Incorrect API key provided", code: "invalid_api_key" } });
+    if (model === "busy" || model === "google/gemma-4-31b-it:free") {
+      return send(503, { error: { message: "This model is currently experiencing high demand." } });
+    }
     if (model === "retired") return send(404, { error: { message: "This model is unavailable for free. The paid version is available now" } });
     return send(200, { choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } });
   });
@@ -71,8 +74,34 @@ const main = async () => {
   const retired = await callModel({ ai, choice: { providerId: "p", model: "retired" }, fallback: { providerId: "p", model: "good" }, stage: "translation", request, usage });
   check("a retired model (404) is not retried, the fallback answers", retired.fallbackUsed && seen.length === 2, seen.map((entry) => entry.model).join(" -> "));
 
+  // 5. An overloaded model is tried twice (not once per key), then the fallback.
+  seen.length = 0;
+  ai = settings(["good-4", "good-5", "good-6", "good-7"], port);
+  const started = Date.now();
+  const busy = await callModel({ ai, choice: { providerId: "p", model: "busy" }, fallback: { providerId: "p", model: "good" }, stage: "translation", request, usage });
+  check("an overloaded model gets two tries, then the fallback answers", busy.fallbackUsed && seen.filter((entry) => entry.model === "busy").length === 2 && seen.length === 3, `${seen.map((entry) => entry.model).join(" -> ")} in ${Math.round((Date.now() - started) / 1000)} s`);
+
+  // 6. No fallback configured: a cheaper sibling from the same catalog preset answers.
+  seen.length = 0;
+  const openrouter = {
+    providers: [{ id: "or", name: "OpenRouter", kind: "openai", preset: "openrouter", baseUrl: `http://127.0.0.1:${port}`, apiKeys: ["good-8"] }],
+    reader: { providerId: "or", model: "google/gemma-4-31b-it:free" },
+    translator: { providerId: "or", model: "google/gemma-4-31b-it:free" },
+  } as unknown as AiSettings;
+  const sibling = await callModel({ ai: openrouter, choice: openrouter.translator, stage: "translation", request, usage });
+  check("an overloaded model with no fallback: a sibling of the same provider answers", sibling.fallbackUsed && sibling.model !== "google/gemma-4-31b-it:free", `answered by ${sibling.model}`);
+
+  // 7. A cancelled job sends nothing more.
+  seen.length = 0;
+  ai = settings(["good-9"], port);
+  const cancelled = await withCallGate(
+    () => false,
+    () => callModel({ ai, choice: ai.translator, fallback: { providerId: "p", model: "good" }, stage: "translation", request, usage }),
+  ).catch((error: Error) => error);
+  check("a cancelled job makes no further request", cancelled instanceof Error && seen.length === 0, `${seen.length} requests; ${cancelled instanceof Error ? cancelled.message : "no error"}`);
+
   server.close();
-  console.log(`\n${4 - failed}/4 passed`);
+  console.log(`\n${7 - failed}/7 passed`);
   process.exit(failed ? 1 : 0);
 };
 void main();
