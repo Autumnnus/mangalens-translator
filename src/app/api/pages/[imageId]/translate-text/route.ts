@@ -10,6 +10,8 @@ import { combineUsage } from "@/server/llm/usage";
 import { getOwnedImage } from "@/server/pages/layoutService";
 import { ledgerRecorder } from "@/server/usage/ledger";
 import { loadStoryContext, resolvePageSettings, translateRegions } from "@/server/pipeline/translatePage";
+import { measureCapacities } from "@/server/render/capacity";
+import { loadServerFonts } from "@/server/render/fonts";
 import { TranslationSettings, UsageBreakdown } from "@/types";
 import { calculateUsageCost } from "@/utils/cost";
 import { eq } from "drizzle-orm";
@@ -29,6 +31,12 @@ const bodySchema = z.object({
 /**
  * Text-only re-translation for the editor. No image is sent; the layout is
  * returned with translations filled in and nothing is stored except usage.
+ * Lines the models refuse come back untranslated with `status.translation`
+ * set instead of failing the request.
+ *
+ * Regions whose container a render already resolved get the same max_chars
+ * budgets as the pipeline, measured from the stored masks without loading
+ * the image; regions never rendered go without.
  */
 export async function POST(request: Request, context: Context) {
   const session = await auth();
@@ -72,6 +80,12 @@ export async function POST(request: Request, context: Context) {
     }
 
     const targetIds = new Set(targets.map((region) => region.id));
+    let budgets: Map<string, number> | undefined;
+    try {
+      budgets = measureCapacities({ layout, fonts: await loadServerFonts(), ids: targetIds });
+    } catch (error) {
+      console.warn("Capacity estimate failed; translating without budgets", image.id, error);
+    }
     const story = await loadStoryContext(image);
     const usageEntries: UsageBreakdown[] = [];
     const recorder = ledgerRecorder({ userId, imageId: image.id });
@@ -92,14 +106,17 @@ export async function POST(request: Request, context: Context) {
         },
         regions: targets,
         usage: usageEntries,
+        budgets,
       }),
     ).finally(recorder.flush);
-    const byId = new Map(translated.regions.map((region) => [region.id, region.translatedText]));
+    // Refused or failed regions come back with their old text and a status.
+    const byId = new Map(translated.regions.map((region) => [region.id, region]));
     const nextLayout = {
       ...layout,
-      regions: layout.regions.map((region) =>
-        byId.has(region.id) ? { ...region, translatedText: byId.get(region.id)! } : region,
-      ),
+      regions: layout.regions.map((region) => {
+        const result = byId.get(region.id);
+        return result ? { ...region, translatedText: result.translatedText, status: result.status } : region;
+      }),
       meta: { ...layout.meta, updatedAt: new Date().toISOString() },
     };
 

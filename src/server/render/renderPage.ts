@@ -1,5 +1,5 @@
 import sharp from "sharp";
-import { fontSizeBounds, scaleLayout } from "@/layout/defaults";
+import { scaleLayout } from "@/layout/defaults";
 import { polygonShape, polygonSpans } from "@/layout/typeset";
 import { FontSet } from "@/layout/fontEngine";
 import { planRegion, RegionPlan, ResolvedRegionFacts } from "@/layout/plan";
@@ -17,6 +17,7 @@ import {
   detectBubbleInterior,
   fillEllipse,
   fillPolygon,
+  fillPolygonPreservingArtwork,
   fillRoundedRect,
   findInteriorByFlood,
   hexToRgb,
@@ -44,6 +45,12 @@ export interface RenderPageOptions {
   fonts: FontSet;
   format?: "jpeg" | "png" | "auto";
   quality?: number;
+  /**
+   * Masks already resolved against these pixels (capacity estimate, fit
+   * check). A region whose geometry is unchanged reuses its entry instead of
+   * searching the pixels again.
+   */
+  resolutions?: MaskResolutions;
 }
 
 export interface RenderPageResult {
@@ -61,8 +68,15 @@ const MAX_INPUT_PIXELS = 120_000_000;
 /** An interior this many times larger than its text has spread into artwork. */
 const MAX_INTERIOR_TO_TEXT = 10;
 
+/**
+ * A region without a translation (nothing read, a line the provider
+ * refused, a block that is not text) keeps its source lettering: nothing is
+ * cleaned, erased or typeset there.
+ */
+const hasTranslation = (region: Region) => !region.hidden && !!region.translatedText.trim();
+
 const shouldClean = (region: Region) =>
-  !region.hidden &&
+  hasTranslation(region) &&
   region.placement === "inside" &&
   region.fill.mode !== "none" &&
   region.mask.type !== "none";
@@ -84,6 +98,16 @@ export const glyphCore = (region: Region): Box => {
     Math.min(margin, region.textBox.w * 0.15),
     Math.min(margin, region.textBox.h * 0.2),
   );
+};
+
+/**
+ * Where the source glyphs are: the glyph core plus a small margin for
+ * descenders, accents and anti-aliasing. Cleaning paints everything here.
+ */
+const glyphArea = (region: Region): Box => {
+  const core = glyphCore(region);
+  const margin = (region.sourceLineHeight ?? core.h / 3) * 0.15;
+  return { x: core.x - margin, y: core.y - margin, w: core.w + margin * 2, h: core.h + margin * 2 };
 };
 
 /**
@@ -444,11 +468,21 @@ const eraseResidualGlyphs = (raw: RawImage, region: Region, fill: string) => {
   return patches;
 };
 
-const applyFill = (raw: RawImage, mask: Mask, color: string) => {
+/**
+ * Paints a region's mask. An interior found in the pixels is a row hull that
+ * can include artwork crossing it; that artwork is kept (see
+ * fillPolygonPreservingArtwork), only the glyph area is painted whole. A
+ * mask the user drew is painted exactly as drawn.
+ */
+const applyFill = (raw: RawImage, region: Region, color: string) => {
+  const { mask } = region;
   switch (mask.type) {
     case "polygon":
-      fillPolygon(raw, mask.points, color);
-      break;
+      if (region.maskSource === "manual") {
+        fillPolygon(raw, mask.points, color);
+        return 0;
+      }
+      return fillPolygonPreservingArtwork(raw, mask.points, color, glyphArea(region));
     case "ellipse":
       fillEllipse(raw, mask.box, color);
       break;
@@ -458,46 +492,117 @@ const applyFill = (raw: RawImage, mask: Mask, color: string) => {
     default:
       break;
   }
+  return 0;
 };
+
+/** A resolved mask, valid while the region's `key` (its geometry and settings) is unchanged. */
+export type MaskResolution = { key: string; region: Region; facts: ResolvedRegionFacts };
+export type MaskResolutions = Map<string, MaskResolution>;
+
+/** Everything resolveRegionMask reads from a region, plus whether it is cleaned at all. */
+const resolutionKey = (region: Region) =>
+  JSON.stringify([
+    region.kind,
+    region.placement,
+    region.textBox,
+    region.detectorBox,
+    region.textBoxPrecise,
+    region.bubbleBox,
+    region.sourceLineHeight,
+    region.mask,
+    region.maskSource,
+    region.fill,
+    region.source,
+    !!region.locked,
+    hasTranslation(region),
+  ]);
+
+/** The original as the renderer reads it: EXIF-rotated, no alpha, raw pixels. */
+export const decodeOriginal = async (original: Buffer) => {
+  const source = sharp(original, { limitInputPixels: MAX_INPUT_PIXELS }).rotate();
+  const metadata = await source.metadata();
+  const { data, info } = await source.removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  const raw: RawImage = { data, width: info.width, height: info.height, channels: info.channels };
+  return { raw, format: metadata.format };
+};
+
+/**
+ * Resolves every visible region's mask against the pixels (reading only).
+ * Entries in `resolutions` are reused when their key still matches, and
+ * fresh results are added to it. Only the geometry is taken from an entry:
+ * text, style and status are the region's own.
+ */
+export const resolveMasks = (
+  raw: RawImage,
+  regions: Region[],
+  resolutions?: MaskResolutions,
+): { resolved: Region[]; facts: Map<string, ResolvedRegionFacts> } => {
+  const facts = new Map<string, ResolvedRegionFacts>();
+  const resolved = regions.map((region) => {
+    if (region.hidden) return region;
+    const key = resolutionKey(region);
+    const cached = resolutions?.get(region.id);
+    if (cached && cached.key === key) {
+      // Facts are copied: the renderer appends diagnostics to them.
+      facts.set(region.id, {
+        ...cached.facts,
+        maskDiagnostics: cached.facts.maskDiagnostics ? [...cached.facts.maskDiagnostics] : undefined,
+      });
+      const { textBox, detectorBox, mask, maskSource } = cached.region;
+      return { ...region, textBox, detectorBox, mask, maskSource };
+    }
+    const result = resolveRegionMask(raw, region);
+    resolutions?.set(region.id, {
+      key,
+      region: result.region,
+      facts: { ...result.facts, maskDiagnostics: result.facts.maskDiagnostics ? [...result.facts.maskDiagnostics] : undefined },
+    });
+    facts.set(region.id, result.facts);
+    return result.region;
+  });
+  return { resolved, facts };
+};
+
+/**
+ * Typesetting plans for every region with a translation. Pure: nothing is
+ * painted, so the fit of a layout can be checked without rendering it.
+ */
+export const planLayout = (
+  layout: PageLayout,
+  fonts: FontSet,
+  facts: Map<string, ResolvedRegionFacts>,
+): RegionPlan[] =>
+  layout.regions
+    .filter(hasTranslation)
+    // Plans see the resolved neighbours: regions sharing a container split it.
+    .map((region) => {
+      const plan = planRegion(region, layout, fonts, facts.get(region.id));
+      if (!plan.info.overflow || !plan.typeset) return plan;
+      const note = `text does not fit its area even at ${plan.typeset.fontSize.toFixed(1)}px; set at the floor size, nothing painted behind it`;
+      const diagnostics = [...(plan.info.maskDiagnostics ?? []).slice(-19), note];
+      return { ...plan, info: { ...plan.info, maskDiagnostics: diagnostics } };
+    });
 
 export const renderPage = async (
   options: RenderPageOptions,
 ): Promise<RenderPageResult> => {
-  const source = sharp(options.original, {
-    limitInputPixels: MAX_INPUT_PIXELS,
-  }).rotate();
-  const metadata = await source.metadata();
-  const { data, info } = await source
-    .removeAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true });
-  const raw: RawImage = {
-    data,
-    width: info.width,
-    height: info.height,
-    channels: info.channels,
-  };
+  const { raw, format: sourceFormat } = await decodeOriginal(options.original);
 
-  const layout = scaleLayout(options.layout, info.width, info.height);
+  const layout = scaleLayout(options.layout, raw.width, raw.height);
   const ordered = [...layout.regions].sort((a, b) => a.order - b.order);
 
   // Pass 1: resolve and paint every mask before any text is placed, so an
   // overlapping neighbour cannot paint over typeset glyphs.
-  const facts = new Map<string, ResolvedRegionFacts>();
-  const resolved: Region[] = ordered.map((region) => {
-    if (region.hidden) return region;
-    const result = resolveRegionMask(raw, region);
-    facts.set(region.id, result.facts);
-    return result.region;
-  });
+  const { resolved, facts } = resolveMasks(raw, ordered, options.resolutions);
   for (const region of resolved) {
-    if (!region.hidden && region.placement === "inside" && region.mask.type === "inpaint") {
+    if (hasTranslation(region) && region.placement === "inside" && region.mask.type === "inpaint") {
       inpaintGlyphs(raw, region.textBox, region.sourceLineHeight ? region.sourceLineHeight * 0.6 : undefined);
       continue;
     }
     const fill = facts.get(region.id)?.fillColor;
     if (!shouldClean(region) || !fill) continue;
-    applyFill(raw, region.mask, fill);
+    const kept = applyFill(raw, region, fill);
+    if (kept > 0) facts.get(region.id)?.maskDiagnostics?.push(`${kept} px of artwork inside the interior kept`);
     // A found interior that stops short of the glyphs (leaky outline, tail)
     // would leave fragments; the glyph core itself is safe to paint. The
     // whole detector box is not: it often reaches onto the outline.
@@ -521,38 +626,11 @@ export const renderPage = async (
     if (patched > 0) facts.get(region.id)?.maskDiagnostics?.push(`${patched} leftover glyph(s) painted over`);
   }
 
-  // Pass 2: typeset. Text never leaves the cleaned area: a translation that
-  // does not fit first gets a smaller minimum size, then a clean backing
-  // behind its block instead of spilling onto the artwork.
-  const context = { ...layout, regions: resolved };
-  const plans: RegionPlan[] = resolved
-    .filter((region) => !region.hidden && region.translatedText.trim())
-    // Plans see the resolved neighbours: regions sharing a container split it.
-    .map((region) => {
-      const regionFacts = facts.get(region.id);
-      const plan = planRegion(region, context, options.fonts, regionFacts);
-      if (!plan.info.overflow || region.style.fontSize !== "auto") return plan;
-      const { min } = fontSizeBounds(region, layout.width);
-      const smaller = planRegion(
-        { ...region, style: { ...region.style, minFontSize: Math.max(7, min * 0.75) } },
-        context,
-        options.fonts,
-        regionFacts,
-      );
-      const chosen = smaller.info.overflow ? smaller : { ...smaller, region };
-      if (chosen.info.overflow && chosen.typeset && shouldClean(region) && regionFacts?.fillColor) {
-        const block = chosen.typeset.block;
-        const pad = chosen.typeset.fontSize * 0.35;
-        fillRoundedRect(
-          raw,
-          { x: block.x - pad, y: block.y - pad * 0.6, w: block.w + pad * 2, h: block.h + pad * 1.2 },
-          0.3,
-          regionFacts.fillColor,
-        );
-        regionFacts.maskDiagnostics?.push("text larger than its container; backing painted behind it");
-      }
-      return { ...chosen, region };
-    });
+  // Pass 2: typeset. Nothing is painted here: text that does not fit even
+  // at the floor size (after tighter spacing and condensing, see
+  // typesetText) is set at that size and reported, never given a backing
+  // that would cover artwork outside the container.
+  const plans = planLayout({ ...layout, regions: resolved }, options.fonts, facts);
 
   const svg = buildOverlaySvg({
     width: raw.width,
@@ -567,7 +645,7 @@ export const renderPage = async (
 
   const format =
     options.format === "auto" || !options.format
-      ? metadata.format === "png"
+      ? sourceFormat === "png"
         ? "png"
         : "jpeg"
       : options.format;
@@ -575,7 +653,10 @@ export const renderPage = async (
     format === "png"
       ? await composed.png({ compressionLevel: 8 }).toBuffer()
       : await composed
-          .jpeg({ quality: options.quality ?? 92, mozjpeg: true })
+          // mozjpeg's overshoot deringing streaks hard black edges next to
+          // flat fills (white lines across balloon outlines); it is meant
+          // for black-on-white text, not cleaned artwork.
+          .jpeg({ quality: options.quality ?? 92, mozjpeg: true, overshootDeringing: false })
           .toBuffer();
 
   const infoById = new Map(plans.map((plan) => [plan.region.id, plan.info]));

@@ -67,7 +67,9 @@ const regionMarkup = (plan: RegionPlan) => {
         line.x,
         line.baseline,
         typeset.fontSize,
-        region.style.letterSpacing,
+        // The fit may have set the lines tighter than the style asks for.
+        typeset.letterSpacing,
+        typeset.scaleX,
       ),
     )
     .filter(Boolean);

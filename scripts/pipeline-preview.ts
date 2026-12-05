@@ -120,12 +120,16 @@ const main = async () => {
       await writeFile(`${base}_overlay.jpg`, Buffer.from(overlay.base64, "base64"));
     }
     const read = detection.blocks.length
-      ? await readBlocks({ ai, original, width, height, blocks: detection.blocks, usage })
-      : { regions: [], sourceLanguage: undefined, scene: undefined, model: reader };
-    console.log(`Reading (${read.model}): ${read.regions.length} regions, language=${read.sourceLanguage ?? "?"}`);
+      ? await readBlocks({ ai, original, width, height, blocks: detection.blocks, usage, adult: !!args.get("adult") })
+      : { regions: [], sourceLanguage: undefined, scene: undefined, model: reader, cropsOnly: false, notText: 0, unread: 0 };
+    console.log(
+      `Reading (${read.model}${read.cropsOnly ? ", crops only" : ""}): ${read.regions.length} regions, ${read.unread} unread, ${read.notText} not text, language=${read.sourceLanguage ?? "?"}`,
+    );
     if (read.scene) console.log(`Scene: ${read.scene}`);
     for (const region of read.regions) {
-      console.log(`  [${region.kind}${region.speaker ? ` · ${region.speaker}` : ""}] ${JSON.stringify(region.sourceText)}`);
+      console.log(
+        `  [${region.kind}${region.speaker ? ` · ${region.speaker}` : ""}${region.reading === "unread" ? " · UNREAD" : ""}] ${JSON.stringify(region.sourceText)}${region.note ? ` (${region.note})` : ""}`,
+      );
     }
     reading = { regions: read.regions, sourceLanguage: read.sourceLanguage, scene: read.scene };
     if (cachePath) await writeFile(cachePath, JSON.stringify(reading, null, 2));
@@ -133,13 +137,18 @@ const main = async () => {
 
   const regions = regionsFromReading(reading.regions, reading.sourceLanguage);
   if (!reading.translations) {
-    const { translations } = await translateItems({
+    const { translations, outcomes, notes } = await translateItems({
       ai,
       targetLanguage,
       context: { sourceLanguage: reading.sourceLanguage, scene: reading.scene, adult: !!args.get("adult") },
-      items: regions.map((region) => ({ id: region.id, kind: region.kind, text: region.sourceText, speaker: region.speaker })),
+      items: regions
+        .filter((region) => region.sourceText.trim())
+        .map((region) => ({ id: region.id, kind: region.kind, text: region.sourceText, speaker: region.speaker })),
       usage,
     });
+    for (const [id, outcome] of outcomes) {
+      if (outcome !== "ok") console.log(`  ${id}: ${outcome}${notes.get(id) ? ` (${notes.get(id)})` : ""}`);
+    }
     reading.translations = Object.fromEntries(translations);
     if (cachePath) await writeFile(cachePath, JSON.stringify(reading, null, 2));
   }

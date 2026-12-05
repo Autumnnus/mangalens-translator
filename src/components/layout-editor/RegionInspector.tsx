@@ -2,6 +2,7 @@ import { FONT_FAMILIES, FONT_FAMILY_IDS, FontFamilyId } from "@/layout/fonts";
 import { RegionPlan } from "@/layout/plan";
 import { Region, REGION_KINDS, RegionKind } from "@/layout/types";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Languages,
@@ -46,6 +47,35 @@ const KIND_LABELS: Record<RegionKind, string> = {
   caption: "Caption",
   sfx: "Sound effect",
   label: "Label",
+};
+
+/** What the pipeline reported for a region, as short lines; empty when all went well. */
+const statusLines = (region: Region): { text: string; warn: boolean }[] => {
+  const status = region.status;
+  if (!status) return [];
+  const open = !region.translatedText.trim();
+  const lines: { text: string; warn: boolean }[] = [];
+  if (status.reading === "unread") {
+    lines.push({
+      text: region.sourceText.trim()
+        ? "Not read by the model; source text entered by hand."
+        : "Not read: no text came back for this block. Type the source text to translate it, or delete the region.",
+      warn: open,
+    });
+  } else if (status.reading === "fallback") {
+    lines.push({ text: "Read by the fallback model.", warn: false });
+  }
+  if (status.translation === "refused") {
+    lines.push({ text: open ? "Translation refused by the models." : "Translation was refused; text entered by hand.", warn: open });
+  } else if (status.translation === "failed") {
+    lines.push({ text: open ? "Translation failed." : "Translation failed; text entered by hand.", warn: open });
+  } else if (status.translation === "mt") {
+    lines.push({ text: "Machine-translated (DeepL) after the models refused. Worth a review.", warn: false });
+  }
+  if (status.shortened) {
+    lines.push({ text: "Shortened to fit the balloon; the first translation was too long.", warn: false });
+  }
+  return lines;
 };
 
 const colorInputClass =
@@ -111,6 +141,7 @@ const RegionInspector: React.FC<Props> = ({
   const info = region.render;
   const maskType = region.mask.type;
   const overflow = plan?.info.overflow ?? info?.overflow;
+  const pipelineStatus = statusLines(region);
 
   return (
     <div className="flex flex-col gap-3">
@@ -146,6 +177,21 @@ const RegionInspector: React.FC<Props> = ({
           </IconButton>
         </div>
       </div>
+
+      {pipelineStatus.length > 0 && (
+        <div
+          role="status"
+          className="flex flex-col gap-1 rounded-control border border-line bg-page-2 px-3 py-2 text-xs leading-snug"
+        >
+          {pipelineStatus.map((line) => (
+            <p key={line.text} className={line.warn ? "flex items-start gap-1.5 text-warn" : "text-ink-2"}>
+              {line.warn && <AlertTriangle aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0" />}
+              {line.text}
+            </p>
+          ))}
+          {region.status?.note && <p className="break-words text-ink-3">{region.status.note}</p>}
+        </div>
+      )}
 
       <Section title="Text">
         <Field label="Kind" hint="Changing the kind applies its default style.">

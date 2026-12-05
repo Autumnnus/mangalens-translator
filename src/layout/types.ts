@@ -116,6 +116,9 @@ export const regionRenderInfoSchema = z.object({
   textColor: colorSchema,
   strokeColor: z.union([colorSchema, z.literal("none")]),
   overflow: z.boolean(),
+  /** Letter spacing (em) and horizontal glyph scale the fit settled on. */
+  letterSpacing: finite.optional(),
+  scaleX: finite.min(0.5).max(1).optional(),
   maskConfidence: finite.min(0).max(1).optional(),
   maskDiagnostics: z.array(z.string().max(300)).max(20).optional(),
 });
@@ -158,8 +161,21 @@ export const regionSchema = z.object({
   speaker: z.string().max(120).optional(),
   /** Written by the renderer; informational only. */
   render: regionRenderInfoSchema.optional(),
+  /** How the pipeline fared on this region; absent on older layouts. */
+  status: z
+    .object({
+      /** model: read by the reader; fallback: by the reader fallback; unread: no text came back. */
+      reading: z.enum(["model", "fallback", "unread"]).optional(),
+      /** refused/failed regions keep an empty translation; mt: machine translation fallback. */
+      translation: z.enum(["ok", "refused", "failed", "mt"]).optional(),
+      /** The first translation did not fit its balloon; a shorter one was asked for and kept. */
+      shortened: z.boolean().optional(),
+      note: z.string().max(300).optional(),
+    })
+    .optional(),
 });
 export type Region = z.infer<typeof regionSchema>;
+export type RegionStatus = NonNullable<Region["status"]>;
 
 export const pageLayoutSchema = z.object({
   version: z.literal(LAYOUT_VERSION),
@@ -177,6 +193,27 @@ export const pageLayoutSchema = z.object({
     targetLanguage: z.string().max(100).optional(),
     /** The reader's short description of the page, reused as translation context. */
     scene: z.string().max(1500).optional(),
+    /**
+     * "read": the reading was saved but translation has not finished, so the
+     * next run translates without reading again. "translated" (or absent): done.
+     */
+    progress: z.enum(["read", "translated"]).optional(),
+    /** What the reading stage returned, for diagnostics and resuming. */
+    reading: z
+      .object({
+        model: z.string().max(200).optional(),
+        fallbackUsed: z.boolean().optional(),
+        sourceLanguage: z.string().max(16).optional(),
+        /** Detector blocks sent to the reader. */
+        blocks: z.number().int().min(0).max(10_000),
+        /** Blocks the reader called artwork or stray marks (is_text: false). */
+        notText: z.number().int().min(0).max(10_000),
+        /** Blocks the reader skipped, returned empty or refused. */
+        unread: z.number().int().min(0).max(10_000),
+        /** Reading went out as crops only (adult series, or after a refusal). */
+        cropsOnly: z.boolean().optional(),
+      })
+      .optional(),
   }),
 });
 export type PageLayout = z.infer<typeof pageLayoutSchema>;

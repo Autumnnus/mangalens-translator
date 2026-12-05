@@ -55,6 +55,12 @@ export interface ProcessingMetadata {
     inputMode: "image" | "text";
     fallbackUsed: boolean;
   };
+  /**
+   * Regions this run could not finish, counted when the page completed:
+   * unread (no text came back), refused or failed (no translation), mt
+   * (machine translation fallback). Absent when everything went through.
+   */
+  attention?: { unread: number; refused: number; failed: number; mt: number };
   completedAt: string;
 }
 
@@ -107,6 +113,52 @@ export type PageJobStage =
 export interface PageJobOptions {
   targetLanguage?: string;
   customInstructions?: string;
+  /**
+   * Times the job went back to the queue (busy models, interrupted by a
+   * restart). The page fails once this reaches the queue's bound.
+   */
+  requeues?: number;
+}
+
+/** The user's queue switches, stored in `users.settings.queue`. */
+export interface QueueSettings {
+  /** No new job starts; running pages finish. */
+  paused?: boolean;
+  /** Pages translated at once (1-4, default 2). */
+  concurrency?: number;
+}
+
+export interface QueueStateView {
+  paused: boolean;
+  concurrency: number;
+  /** No job starts before `until` (busy models, used-up daily quota). */
+  cooldown?: { until: string; reason: string };
+}
+
+/** A job in the queue view, with the page and series it belongs to. */
+export interface QueueJobView extends PageJobSummary {
+  seriesName: string;
+  fileName: string;
+  pageNumber: number;
+  /** 1-based place among the queued jobs, in execution order. */
+  position?: number;
+}
+
+export interface QueueView {
+  state: QueueStateView;
+  running: QueueJobView[];
+  /** Execution order. */
+  queued: QueueJobView[];
+  /** Last finished jobs, newest first. */
+  recent: QueueJobView[];
+}
+
+export interface EnqueueResult {
+  queued: number;
+  /** Pages skipped because a job is already queued or running. */
+  alreadyActive: number;
+  /** Pages skipped because they are translated (series-wide request only). */
+  alreadyDone: number;
 }
 
 export interface PageJobSummary {
@@ -181,6 +233,15 @@ export interface AiSettings {
   readerFallback?: AiModelChoice;
   /** Tried when the translator keeps failing. */
   translatorFallback?: AiModelChoice;
+  /** Machine translation for lines every model refused or failed. */
+  mt?: AiMtSettings;
+}
+
+/** DeepL as the last resort for single lines; free keys end in ":fx". */
+export interface AiMtSettings {
+  provider: "deepl";
+  apiKey: string;
+  enabled: boolean;
 }
 
 export interface TranslationSettings {
@@ -189,6 +250,8 @@ export interface TranslationSettings {
   customInstructions?: string;
   /** Show pipeline, model, token and timing details on each page card. */
   developerMode?: boolean;
+  /** Pause and concurrency of the server-side queue. */
+  queue?: QueueSettings;
   // Fields below come from accounts saved before the provider-neutral AI
   // settings. They are read once to build `ai` and never written again.
   translationPipeline?: string;

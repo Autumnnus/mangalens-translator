@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronUp, Pencil, Trash2 } from "lucide-react";
 import React from "react";
+import { useUIStore } from "../../stores/useUIStore";
 import { Series } from "../../types";
 import { cn } from "../../utils/cn";
 import { IconButton, Mono, ProgressBar } from "../ui";
@@ -44,6 +45,7 @@ const SeriesRow: React.FC<SeriesRowProps> = ({
     (errors > 0 ? `, ${errors} failed` : "");
 
   const stop = (event: React.SyntheticEvent) => event.stopPropagation();
+  const lastPreviewed = useUIStore((state) => state.lastPreviewedSeriesId === series.id);
 
   return (
     <div
@@ -67,7 +69,9 @@ const SeriesRow: React.FC<SeriesRowProps> = ({
         collapsed ? "mx-1 justify-center px-0 py-1.5" : "mr-1 px-2 py-1.5",
         active
           ? "bg-npb shadow-[inset_2px_0_0_var(--c-action)]"
-          : "hover:bg-page-2",
+          : lastPreviewed
+            ? "bg-page-2"
+            : "hover:bg-page-2",
       )}
     >
       <SeriesIcon

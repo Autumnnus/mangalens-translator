@@ -64,12 +64,48 @@ export class ModelCallError extends Error {
   /** A quota the provider said was exceeded. */
   quota?: QuotaHit;
   limits?: LimitWindow[];
+  /** Not sent: the page's budget of extra calls was used up. */
+  capped?: boolean;
   constructor(message: string, init: Partial<ModelCallError> = {}) {
     super(message);
     this.name = "ModelCallError";
     Object.assign(this, init);
   }
 }
+
+/**
+ * Extra requests a page may still make while working around refusals
+ * (smaller retries, split requests). Shared by reading and translation so
+ * one stubborn page cannot burn a free daily quota.
+ */
+export interface CallBudget {
+  remaining: number;
+}
+
+export const EXTRA_CALLS_PER_PAGE = 8;
+
+export const createCallBudget = (limit = EXTRA_CALLS_PER_PAGE): CallBudget => ({ remaining: limit });
+
+/**
+ * A failure that a smaller or plainer request may get past: a refusal, an
+ * unusable answer, a rejected request. Quota, rate limits, outages and
+ * configuration problems (keys, model ids) are not: retrying in pieces would
+ * only spend more calls on the same wall.
+ */
+export const isDegradable = (error: unknown) => {
+  const failure = error as ModelCallError;
+  if (!failure || failure.capped) return false;
+  if (failure.blocked) return true;
+  if (failure.quota || isRetryable(error)) return false;
+  const message = error instanceof Error ? error.message : String(error);
+  // Gemini reports a bad key as 400; setup problems fail the page as before.
+  if (SETUP_PROBLEM.test(message)) return false;
+  const status = failure.status;
+  return status === undefined || status === 400 || status === 413 || status === 422;
+};
+
+const SETUP_PROBLEM =
+  /api[_ -]?key|unauthori[sz]ed|authenticat|permission|is not configured|model[_ ]not[_ ]found|no such model|does not exist|not supported/i;
 
 /** Rate limits, overload and transient server errors: worth another try. */
 export const isRetryable = (error: unknown) => {
@@ -79,6 +115,10 @@ export const isRetryable = (error: unknown) => {
   if (status === 408 || status === 409 || status === 429 || (status !== undefined && status >= 500)) {
     return true;
   }
+  // Any other 4xx is the provider's final word (unknown model, bad request,
+  // no access). Its text may still say "unavailable": OpenRouter answers 404
+  // "This model is unavailable for free" for a retired free model.
+  if (status !== undefined && status >= 400 && status < 500) return false;
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
   return /rate limit|too many requests|overloaded|unavailable|timeout|econnreset|fetch failed/.test(message);
 };

@@ -6,12 +6,16 @@ import {
   LayoutGrid,
   List,
   MoreHorizontal,
+  Pause,
+  Play,
   Square,
+  StopCircle,
   Trash2,
   Upload,
   Zap,
 } from "lucide-react";
 import React, { useRef } from "react";
+import { formatClock } from "../../utils/queue";
 import { Button, Chip, IconButton, Menu, SegmentedControl, Select } from "../ui";
 
 export type ViewMode = "grid" | "list" | "large";
@@ -34,8 +38,15 @@ interface EditorToolbarProps {
   isProcessingAll: boolean;
   canTranslateAll: boolean;
   onTranslateAll: () => void;
-  batchSize: number;
-  onBatchSizeChange: (size: number) => void;
+  /** Pages the server translates at once (the user's queue, 1-4). */
+  concurrency: number;
+  onConcurrencyChange: (value: number) => void;
+  /** Set while this series has queued or running pages. */
+  seriesQueue?: SeriesQueueState;
+  onPauseQueue: () => void;
+  onResumeQueue: () => void;
+  /** Cancels the remaining pages of this series. */
+  onStopSeries: () => void;
   onUpload: (files: FileList | null) => void;
   isUploading: boolean;
   /** v1 pages plus migrated pages awaiting review. */
@@ -45,6 +56,19 @@ interface EditorToolbarProps {
   onSelectPage: () => void;
   isViewOnly: boolean;
 }
+
+export interface SeriesQueueState {
+  /** Queued and running pages of this series. */
+  active: number;
+  /** The user's queue is paused (it is shared by every series). */
+  paused: boolean;
+  /** The queue waits for busy models until then (ISO). */
+  waitingUntil?: string;
+  /** Queue action in flight. */
+  pending?: string;
+}
+
+const CONCURRENCY_OPTIONS = [1, 2, 3, 4];
 
 const FILTERS: Array<{ id: PageFilter; label: string; tone: "neutral" | "accent" | "ok" | "warn" | "danger" }> = [
   { id: "all", label: "All", tone: "neutral" },
@@ -64,8 +88,12 @@ const EditorToolbar: React.FC<EditorToolbarProps> = ({
   isProcessingAll,
   canTranslateAll,
   onTranslateAll,
-  batchSize,
-  onBatchSizeChange,
+  concurrency,
+  onConcurrencyChange,
+  seriesQueue,
+  onPauseQueue,
+  onResumeQueue,
+  onStopSeries,
   onUpload,
   isUploading,
   migrationCount,
@@ -140,33 +168,75 @@ const EditorToolbar: React.FC<EditorToolbarProps> = ({
               <Button
                 variant="primary"
                 icon={<Zap />}
-                loading={isProcessingAll}
-                disabled={!canTranslateAll}
+                loading={isProcessingAll && !seriesQueue?.paused}
+                disabled={!canTranslateAll || isProcessingAll}
                 onClick={onTranslateAll}
                 className="rounded-r-none"
                 title={
-                  canTranslateAll
-                    ? "Queue every page that is not translated yet"
-                    : "Every page is already translated"
+                  seriesQueue?.waitingUntil
+                    ? `The models are busy; the queue goes on at ${formatClock(seriesQueue.waitingUntil)}`
+                    : canTranslateAll
+                      ? "Queue every page that is not translated yet"
+                      : "Every page is already translated"
                 }
               >
-                {isProcessingAll ? "Translating…" : "Translate all"}
+                {!isProcessingAll
+                  ? "Translate all"
+                  : seriesQueue?.paused
+                    ? "Paused"
+                    : seriesQueue?.waitingUntil
+                      ? "Waiting…"
+                      : "Translating…"}
               </Button>
               <Select
-                aria-label="Batch size"
-                title="Pages per batch"
+                aria-label="Pages translated at once"
+                title="Pages translated at once"
                 selectSize="md"
-                value={batchSize}
-                onChange={(event) => onBatchSizeChange(Number(event.target.value))}
+                value={concurrency}
+                onChange={(event) => onConcurrencyChange(Number(event.target.value))}
                 className="w-[4.75rem] [&>select]:rounded-l-none [&>select]:border-l-0"
               >
-                {[...Array(10)].map((_, index) => (
-                  <option key={index + 1} value={index + 1}>
-                    ×{index + 1}
+                {CONCURRENCY_OPTIONS.map((value) => (
+                  <option key={value} value={value}>
+                    ×{value}
                   </option>
                 ))}
               </Select>
             </div>
+
+            {seriesQueue && (
+              <div className="flex items-center gap-1" role="group" aria-label="Queue of this series">
+                {seriesQueue.paused || seriesQueue.waitingUntil ? (
+                  <IconButton
+                    label={seriesQueue.paused ? "Resume the queue" : "Resume now"}
+                    variant="secondary"
+                    className="text-action"
+                    loading={seriesQueue.pending === "resume"}
+                    onClick={onResumeQueue}
+                  >
+                    <Play />
+                  </IconButton>
+                ) : (
+                  <IconButton
+                    label="Pause the queue (running pages finish)"
+                    variant="secondary"
+                    loading={seriesQueue.pending === "pause"}
+                    onClick={onPauseQueue}
+                  >
+                    <Pause />
+                  </IconButton>
+                )}
+                <Button
+                  variant="danger"
+                  icon={<StopCircle />}
+                  loading={seriesQueue.pending === "cancel"}
+                  onClick={onStopSeries}
+                  title={`Cancel the ${seriesQueue.active} remaining page${seriesQueue.active === 1 ? "" : "s"} of this series`}
+                >
+                  Stop
+                </Button>
+              </div>
+            )}
 
             <Menu
               items={[

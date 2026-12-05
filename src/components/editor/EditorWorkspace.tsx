@@ -17,6 +17,7 @@ import {
 } from "../../hooks/useImageMutations";
 import { useImageProcessor } from "../../hooks/useImageProcessor";
 import { useImageUpload } from "../../hooks/useImageUpload";
+import { useJobQueue } from "../../hooks/useJobQueue";
 import { usePageJobs } from "../../hooks/usePageJobs";
 import {
   useSeriesImagesQuery,
@@ -62,17 +63,16 @@ const EditorWorkspace: React.FC = () => {
   const developerMode = useSettingsStore(
     (state) => state.settings.developerMode === true,
   );
-  const batchSize = useSettingsStore((state) => state.settings.batchSize ?? 10);
-  const updateSettings = useSettingsStore((state) => state.updateSettings);
 
   const { data: seriesListData } = useSeriesQuery();
   const { data: imagesData, isLoading: isImagesLoading } =
     useSeriesImagesQuery(activeSeriesId);
-  const { byImage } = usePageJobs(activeSeriesId);
+  const { byImage, activeJobs } = usePageJobs(activeSeriesId);
+  const queue = useJobQueue(!isViewOnly);
 
   const { confirm } = useConfirm();
   const { handleFileUpload, isUploading } = useImageUpload();
-  const { processAll, processImage, cancelProcessing, isProcessingAll } =
+  const { processAll, processSelected, processImage, cancelProcessing, isProcessingAll } =
     useImageProcessor();
   const { mutate: reorderImages } = useReorderImagesMutation();
   const { mutate: deleteImage } = useDeleteImageMutation();
@@ -387,35 +387,29 @@ const EditorWorkspace: React.FC = () => {
   );
 
   const handleTranslateSelected = useCallback(async () => {
-    const selectedImages = images.filter(
-      (image) =>
-        selectedImageIds.has(image.id) && image.status !== "processing",
-    );
-    if (selectedImages.length === 0 || isBulkTranslating || isProcessingAll) {
-      return;
-    }
-
+    const imageIds = images
+      .filter((image) => selectedImageIds.has(image.id))
+      .map((image) => image.id);
+    if (imageIds.length === 0 || isBulkTranslating) return;
     setIsBulkTranslating(true);
-    showToast(
-      `Queuing ${selectedImages.length} selected page${selectedImages.length === 1 ? "" : "s"}…`,
-      "info",
-      4000,
-    );
-
     try {
-      let completed = 0;
-      for (const image of selectedImages) {
-        if (await processImage(image, 0, true)) completed += 1;
-      }
-      showToast(
-        `${completed}/${selectedImages.length} selected pages queued.`,
-        completed === selectedImages.length ? "success" : "info",
-        5000,
-      );
+      await processSelected(imageIds);
     } finally {
       setIsBulkTranslating(false);
     }
-  }, [images, isBulkTranslating, isProcessingAll, processImage, selectedImageIds, showToast]);
+  }, [images, isBulkTranslating, processSelected, selectedImageIds]);
+
+  /** Cancels the queued and running pages of this series only. */
+  const handleStopSeries = useCallback(() => {
+    if (!activeSeriesId) return;
+    const count = activeJobs.length;
+    confirm({
+      title: "Stop translating this series?",
+      message: `${count} queued or running page${count === 1 ? "" : "s"} of this series stop. Pages that were translated before keep their translation.`,
+      onConfirm: () => void queue.cancelAll(activeSeriesId),
+      type: "warning",
+    });
+  }, [activeJobs.length, activeSeriesId, confirm, queue]);
 
   const handleDeleteSelected = useCallback(() => {
     const imageIds = [...selectedImageIds];
@@ -526,8 +520,21 @@ const EditorWorkspace: React.FC = () => {
             isProcessingAll={isProcessingAll}
             canTranslateAll={counts.idle + counts.failed > 0}
             onTranslateAll={() => void processAll()}
-            batchSize={batchSize}
-            onBatchSizeChange={(size) => updateSettings({ batchSize: size })}
+            concurrency={queue.view?.state.concurrency ?? 2}
+            onConcurrencyChange={(value) => void queue.setConcurrency(value)}
+            seriesQueue={
+              activeJobs.length > 0
+                ? {
+                    active: activeJobs.length,
+                    paused: !!queue.view?.state.paused,
+                    waitingUntil: queue.view?.state.cooldown?.until,
+                    pending: queue.pending,
+                  }
+                : undefined
+            }
+            onPauseQueue={() => void queue.pause()}
+            onResumeQueue={() => void queue.resume()}
+            onStopSeries={handleStopSeries}
             onUpload={handleFileUpload}
             isUploading={isUploading}
             migrationCount={migrationCount}

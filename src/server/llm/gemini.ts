@@ -1,5 +1,6 @@
 import { GoogleGenAI, HarmBlockThreshold, HarmCategory, ThinkingLevel } from "@google/genai";
 import { parseGeminiQuota } from "./limits";
+import { isRefusalText } from "./refusal";
 import { ModelCallError, ModelRequest, ModelResponse, parseJsonAnswer, ProviderEndpoint } from "./types";
 
 const SAFETY_SETTINGS = [
@@ -17,6 +18,22 @@ const statusOf = (error: unknown) => {
   const value = candidate?.status ?? candidate?.code;
   const parsed = typeof value === "number" ? value : Number.parseInt(String(value), 10);
   return Number.isFinite(parsed) ? parsed : undefined;
+};
+
+/**
+ * The SDK's error text is the raw JSON body. The page card shows it, so it is
+ * reduced to "503: This model is currently experiencing high demand…"; the
+ * status word stays because key and quota checks look for it.
+ */
+const readableError = (message: string, status?: number) => {
+  try {
+    const body = JSON.parse(message) as { error?: { code?: number; message?: string; status?: string; details?: { reason?: string }[] } };
+    if (!body.error?.message) return message;
+    const reason = body.error.details?.find((detail) => detail.reason)?.reason || body.error.status;
+    return `${body.error.code ?? status ?? ""}: ${body.error.message}${reason ? ` (${reason})` : ""}`.replace(/^: /, "");
+  } catch {
+    return message;
+  }
 };
 
 /** Google Gemini through the official SDK. */
@@ -52,7 +69,7 @@ export const callGemini = async (
     const message = error instanceof Error ? error.message : String(error);
     const status = statusOf(error);
     const quota = status === 429 || /RESOURCE_EXHAUSTED/.test(message) ? parseGeminiQuota(message) : undefined;
-    throw new ModelCallError(message, {
+    throw new ModelCallError(readableError(message, status), {
       status,
       quota: quota ? { scope: quota.scope, limit: quota.limit, resetAt: quota.resetAt } : undefined,
       retryAfterMs: quota?.scope === "day" ? undefined : quota?.retryMs,
@@ -86,6 +103,12 @@ export const callGemini = async (
   try {
     return { json: parseJsonAnswer(response.text), usage };
   } catch (error) {
+    if (isRefusalText(response.text)) {
+      throw new ModelCallError(`The model refused this request: ${response.text.replace(/\s+/g, " ").trim().slice(0, 200)}`, {
+        usage,
+        blocked: true,
+      });
+    }
     throw new ModelCallError(error instanceof Error ? error.message : String(error), { usage });
   }
 };

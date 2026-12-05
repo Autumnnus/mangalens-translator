@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  AlertTriangle,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -13,12 +14,13 @@ import {
   Zap,
 } from "lucide-react";
 import React from "react";
+import { LAST_VIEWED_RING, useLastViewed } from "../../hooks/useLastViewed";
 import { ProcessedImage } from "../../types";
 import { cn } from "../../utils/cn";
 import type { PageStatusView } from "../../utils/stages";
 import { formatInt } from "../../utils/format";
 import { resolveImageUrl } from "../../utils/url";
-import { Button, IconButton, Menu, Mono, StageBar } from "../ui";
+import { Button, Chip, IconButton, Menu, Mono, StageBar } from "../ui";
 
 interface Props {
   image: ProcessedImage;
@@ -125,6 +127,28 @@ const DeveloperMeta: React.FC<{ image: ProcessedImage }> = ({ image }) => {
   );
 };
 
+/**
+ * Regions the last translation could not finish (unread, refused, failed),
+ * from the page's processing record. Null when there is nothing to report.
+ */
+export const pageAttention = (image: ProcessedImage) => {
+  const counts = image.usage?.processing?.attention;
+  if (!counts) return null;
+  const open = counts.unread + counts.refused + counts.failed;
+  const parts = [
+    counts.unread ? `${counts.unread} not read` : "",
+    counts.refused ? `${counts.refused} refused` : "",
+    counts.failed ? `${counts.failed} not translated` : "",
+    counts.mt ? `${counts.mt} machine-translated` : "",
+  ].filter(Boolean);
+  return {
+    open,
+    mt: counts.mt,
+    label: open > 0 ? `${open} region${open === 1 ? "" : "s"} need${open === 1 ? "s" : ""} attention` : `${counts.mt} machine-translated`,
+    detail: `Last translation: ${parts.join(", ")}. Open the layout editor to review.`,
+  };
+};
+
 /** One page in the editor grid. */
 const ImageCard: React.FC<Props> = ({
   image,
@@ -176,6 +200,9 @@ const ImageCard: React.FC<Props> = ({
     onMove("jump", value);
   };
 
+  const attention = status.active ? null : pageAttention(image);
+  const { ref: cardRef, lastViewed } = useLastViewed<HTMLLIElement>(image.id);
+
   const translateLabel =
     image.status === "completed"
       ? "Re-translate"
@@ -185,9 +212,12 @@ const ImageCard: React.FC<Props> = ({
 
   return (
     <li
+      ref={cardRef}
+      data-last-viewed={lastViewed || undefined}
       className={cn(
-        "group/card flex flex-col overflow-hidden rounded-panel border bg-page transition-colors duration-120",
+        "group/card flex scroll-mt-20 flex-col overflow-hidden rounded-panel border bg-page transition-colors duration-120",
         isSelected ? "border-action" : "border-line hover:border-ink-3",
+        lastViewed && LAST_VIEWED_RING,
       )}
     >
       <div className="relative aspect-[2/3] bg-page-2">
@@ -266,6 +296,18 @@ const ImageCard: React.FC<Props> = ({
             </span>
           )}
         </p>
+
+        {attention && (
+          <Chip
+            size="sm"
+            tone={attention.open > 0 ? "warn" : "neutral"}
+            icon={<AlertTriangle />}
+            title={attention.detail}
+            className="self-start"
+          >
+            {attention.label}
+          </Chip>
+        )}
 
         {developerMode && large && <DeveloperMeta image={image} />}
 

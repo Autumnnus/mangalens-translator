@@ -80,23 +80,38 @@ export const isTextDetectorAvailable = async () => {
 
 const roundTo32 = (value: number) => Math.max(32, Math.round(value / 32) * 32);
 
-/** Runs the detector and returns text lines in original pixel coordinates. */
-export const detectTextLines = async (
-  original: Buffer,
-  options: DetectorOptions = {},
-): Promise<{ lines: TextLine[]; width: number; height: number; durationMs: number }> => {
-  const maxEdge = options.maxEdge ?? 960;
-  const threshold = options.threshold ?? 0.3;
-  const boxThreshold = options.boxThreshold ?? 0.45;
-  const unclipRatio = options.unclipRatio ?? 1.6;
+/**
+ * A page this many times taller than wide (webtoon strips, stitched
+ * chapters) is detected in tiles. Resizing its long edge to `maxEdge` would
+ * shrink the width, and the lettering with it, by the same ratio: at 2:1 a
+ * line is already at half the scale a normal 1.4:1 page gets, an 800x10000
+ * strip would be under 80 px wide. Up to 2:1 a single pass still sees
+ * lettering at a usable size, so normal pages (and spreads) keep it.
+ */
+const TILE_ASPECT = 2;
+/** Tile height as a multiple of the page width: the shape of a normal page. */
+const TILE_HEIGHT_RATIO = 1.5;
+/** Overlap between tiles; lines up to half of it tall are whole in one tile. */
+const TILE_OVERLAP_RATIO = 0.25;
 
-  const started = Date.now();
-  const source = sharp(original, { limitInputPixels: 120_000_000 }).rotate();
-  const metadata = await source.metadata();
-  const width = metadata.width || 0;
-  const height = metadata.height || 0;
-  if (!width || !height) throw new Error("Image dimensions could not be read");
+interface DetectorSettings {
+  maxEdge: number;
+  threshold: number;
+  boxThreshold: number;
+  unclipRatio: number;
+}
 
+/**
+ * One inference pass over an image (a page or a tile of one). Lines are in
+ * the image's own pixel coordinates.
+ */
+const detectOnImage = async (
+  source: sharp.Sharp,
+  width: number,
+  height: number,
+  settings: DetectorSettings,
+): Promise<TextLine[]> => {
+  const { maxEdge, threshold, boxThreshold, unclipRatio } = settings;
   // Small scans are upscaled: the detector was trained on text taller than a
   // handful of pixels.
   const longEdge = Math.max(width, height);
@@ -176,8 +191,125 @@ export const detectTextLines = async (
     if (box.w < 3 || box.h < 3) continue;
     lines.push({ box, score });
   }
+  return lines;
+};
 
-  return { lines, width, height, durationMs: Date.now() - started };
+const intersectionArea = (a: Box, b: Box) =>
+  Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) *
+  Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+
+/**
+ * Tiles of a tall page, top to bottom, overlapping by TILE_OVERLAP_RATIO.
+ * Each tile owns the band between the midpoints of its overlaps.
+ */
+export const tallPageTiles = (width: number, height: number) => {
+  const tileHeight = Math.max(1, Math.round(width * TILE_HEIGHT_RATIO));
+  const overlap = Math.round(tileHeight * TILE_OVERLAP_RATIO);
+  const stride = tileHeight - overlap;
+  const count = Math.max(1, Math.ceil((height - overlap) / stride));
+  return Array.from({ length: count }, (_, index) => {
+    const top = index === count - 1 ? Math.max(0, height - tileHeight) : index * stride;
+    const bottom = Math.min(height, top + tileHeight);
+    return {
+      top,
+      height: bottom - top,
+      ownTop: index === 0 ? 0 : top + overlap / 2,
+      ownBottom: index === count - 1 ? height : bottom - overlap / 2,
+    };
+  });
+};
+
+/**
+ * Merges the lines of overlapping tiles. A line belongs to the tile whose
+ * own band holds its centre; in that tile it is whole (it sits at least half
+ * an overlap away from the tile's cut). A line also found by the
+ * neighbouring tile is dropped there, and one the owner only saw cut (taller
+ * than the overlap) is joined with its other part.
+ */
+export const mergeTileLines = (
+  perTile: { lines: TextLine[]; ownTop: number; ownBottom: number }[],
+): TextLine[] => {
+  const kept: TextLine[] = [];
+  for (const tile of perTile) {
+    for (const line of tile.lines) {
+      const centre = line.box.y + line.box.h / 2;
+      if (centre < tile.ownTop || centre >= tile.ownBottom) continue;
+      kept.push(line);
+    }
+  }
+  // Same line kept from two tiles (a tall line cut by a tile edge): join.
+  const merged: TextLine[] = [];
+  for (const line of kept.sort((a, b) => a.box.y - b.box.y)) {
+    const twin = merged.find((other) => {
+      const shared = intersectionArea(other.box, line.box);
+      return shared > 0.5 * Math.min(other.box.w * other.box.h, line.box.w * line.box.h);
+    });
+    if (!twin) {
+      merged.push({ ...line, box: { ...line.box } });
+      continue;
+    }
+    const x = Math.min(twin.box.x, line.box.x);
+    const y = Math.min(twin.box.y, line.box.y);
+    twin.box = {
+      x,
+      y,
+      w: Math.max(twin.box.x + twin.box.w, line.box.x + line.box.w) - x,
+      h: Math.max(twin.box.y + twin.box.h, line.box.y + line.box.h) - y,
+    };
+    twin.score = Math.max(twin.score, line.score);
+  }
+  return merged;
+};
+
+/** Runs the detector and returns text lines in original pixel coordinates. */
+export const detectTextLines = async (
+  original: Buffer,
+  options: DetectorOptions = {},
+): Promise<{ lines: TextLine[]; width: number; height: number; durationMs: number }> => {
+  const settings: DetectorSettings = {
+    maxEdge: options.maxEdge ?? 960,
+    threshold: options.threshold ?? 0.3,
+    boxThreshold: options.boxThreshold ?? 0.45,
+    unclipRatio: options.unclipRatio ?? 1.6,
+  };
+
+  const started = Date.now();
+  const source = sharp(original, { limitInputPixels: 120_000_000 }).rotate();
+  const metadata = await source.metadata();
+  // EXIF orientations 5-8 swap the stored dimensions.
+  const swapped = (metadata.orientation ?? 1) >= 5;
+  const width = (swapped ? metadata.height : metadata.width) || 0;
+  const height = (swapped ? metadata.width : metadata.height) || 0;
+  if (!width || !height) throw new Error("Image dimensions could not be read");
+
+  if (height <= width * TILE_ASPECT) {
+    const lines = await detectOnImage(source, width, height, settings);
+    return { lines, width, height, durationMs: Date.now() - started };
+  }
+
+  // Tall strip: decode once (upright), then detect tile by tile.
+  const { data, info } = await source
+    .flatten({ background: "#ffffff" })
+    .removeAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const raw = { width: info.width, height: info.height, channels: info.channels as 3 };
+  const perTile: { lines: TextLine[]; ownTop: number; ownBottom: number }[] = [];
+  for (const tile of tallPageTiles(info.width, info.height)) {
+    const crop = sharp(data, { raw, limitInputPixels: 120_000_000 }).extract({
+      left: 0,
+      top: tile.top,
+      width: info.width,
+      height: tile.height,
+    });
+    const lines = await detectOnImage(crop, info.width, tile.height, settings);
+    perTile.push({
+      lines: lines.map((line) => ({ ...line, box: { ...line.box, y: line.box.y + tile.top } })),
+      ownTop: tile.ownTop,
+      ownBottom: tile.ownBottom,
+    });
+  }
+  return { lines: mergeTileLines(perTile), width: info.width, height: info.height, durationMs: Date.now() - started };
 };
 
 const overlap = (a0: number, a1: number, b0: number, b1: number) =>

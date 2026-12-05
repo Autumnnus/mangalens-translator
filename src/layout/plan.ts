@@ -288,6 +288,24 @@ export const baseAreaFor = (region: Region, layout: PageLayout): Box => {
   return clampBox(box, layout.width, layout.height);
 };
 
+/**
+ * Smallest size a translation may shrink to when it does not fit at the
+ * region's minimum size (after tighter spacing and condensing).
+ */
+export const reducedFloor = (min: number) => Math.min(min, Math.max(7, min * 0.75));
+
+/** Anchoring may cost at most ~10% of the size the centred layout reaches. */
+const ANCHOR_MAX_LOSS = 0.9;
+
+/**
+ * Text placed in a found or drawn container is centred on the source
+ * lettering. A hand-set text area is where the user wants the text.
+ */
+const anchorsOnSource = (region: Region) =>
+  region.placement === "inside" &&
+  !region.textArea &&
+  (region.mask.type === "polygon" || region.mask.type === "ellipse" || region.mask.type === "rect");
+
 export const planRegion = (
   region: Region,
   layout: PageLayout,
@@ -306,18 +324,35 @@ export const planRegion = (
     rawShape.bounds.h * style.padding,
   );
   const bounds = fontSizeBounds(region, layout.width);
-  const typeset = typesetText({
+  const typesetOptions = {
     text: region.translatedText,
     shape,
     style,
     metrics: font.metrics,
     minFontSize: bounds.min,
     maxFontSize: bounds.max,
+    floorFontSize: reducedFloor(bounds.min),
     locale: localeForLanguage(layout.meta.targetLanguage),
     sourceLines: region.sourceLineHeight
       ? Math.max(1, Math.round(region.textBox.h / region.sourceLineHeight))
       : undefined,
-  });
+  };
+  const centred = () => typesetText(typesetOptions);
+  let typeset: TypesetResult | null;
+  if (anchorsOnSource(region)) {
+    // The translation goes where the source lettering was, unless that
+    // costs clearly smaller text than the middle of the container would.
+    const anchored = typesetText({ ...typesetOptions, anchor: centreOf(region.textBox) });
+    const reachedMax = !!anchored && !anchored.overflow && anchored.fontSize >= bounds.max - 0.15;
+    const middle = reachedMax ? null : centred();
+    typeset =
+      anchored &&
+      !(middle && !middle.overflow && (anchored.overflow || anchored.fontSize < middle.fontSize * ANCHOR_MAX_LOSS))
+        ? anchored
+        : middle;
+  } else {
+    typeset = centred();
+  }
 
   const cleaned =
     region.placement === "inside" &&
@@ -327,7 +362,9 @@ export const planRegion = (
     facts.surfaceLuma ?? (cleaned ? 255 : isContainerKind(region.kind) ? 255 : 128);
   const textColor =
     style.color === "auto" ? contrastingText(surfaceLuma) : style.color;
-  const overArtwork = !cleaned || region.mask.type === "inpaint";
+  // Text that does not fit spills past the cleaned area onto the artwork
+  // and gets the same contrasting stroke as floating text.
+  const overArtwork = !cleaned || region.mask.type === "inpaint" || !!typeset?.overflow;
   const strokeColor =
     style.strokeColor === "none"
       ? "none"
@@ -371,8 +408,11 @@ export const planRegion = (
     textColor,
     strokeColor,
     overflow: typeset?.overflow ?? true,
+    letterSpacing: typeset?.letterSpacing,
+    scaleX: typeset?.scaleX,
     maskConfidence: facts.maskConfidence,
-    maskDiagnostics: facts.maskDiagnostics?.length ? facts.maskDiagnostics : undefined,
+    // The stored schema keeps at most 20 lines; the last ones say what happened.
+    maskDiagnostics: facts.maskDiagnostics?.length ? facts.maskDiagnostics.slice(-20) : undefined,
   };
 
   return {

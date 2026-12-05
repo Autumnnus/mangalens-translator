@@ -2,7 +2,7 @@ import { catalogModel } from "@/lib/aiCatalog";
 import { Box, RegionKind, REGION_KINDS } from "@/layout/types";
 import { TextBlock } from "@/server/detect/textDetector";
 import { callModel } from "@/server/llm/run";
-import { ModelRequest, MessagePart } from "@/server/llm/types";
+import { CallBudget, createCallBudget, isDegradable, ModelCallError, ModelRequest, MessagePart } from "@/server/llm/types";
 import { AiModelChoice, AiSettings, UsageBreakdown } from "@/types";
 import sharp from "sharp";
 
@@ -17,6 +17,12 @@ const canReadImages = (choice?: AiModelChoice) => !!choice && catalogModel(choic
  * order, each introduced by its number. The text is read from the crop, so
  * the answer cannot drift to a neighbouring box, and small lettering is
  * legible because crops are upscaled. Coordinates never come from the model.
+ *
+ * Adult series send the crops only: the full page is what content filters
+ * object to, and the lettering is all the translator needs. Other series fall
+ * back to crops only when the page is refused. A refused crop request is
+ * split in halves down to single crops, so only the refused blocks stay
+ * unread; blocks the reader skips quietly become unread regions too.
  */
 
 export interface DetectedRegion {
@@ -32,6 +38,10 @@ export interface DetectedRegion {
   precise?: boolean;
   /** Who says it: a name or a short visual description. */
   speaker?: string;
+  /** model / fallback: which reader read it; unread: no text came back (empty sourceText). */
+  reading?: "model" | "fallback" | "unread";
+  /** Why a block is unread. */
+  note?: string;
 }
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
@@ -161,6 +171,18 @@ export interface ReadResult {
   sourceLanguage?: string;
   /** What happens on the page, for the translator, which never sees the image. */
   scene?: string;
+  /** Blocks the reader called artwork or stray marks. */
+  notText: number;
+  /** Blocks that came back without text (skipped, empty or refused). */
+  unread: number;
+}
+
+/** Per-block facts the reading calls collected, for parseReadAnswer. */
+export interface ReadProvenance {
+  /** Which model answered for a block (1-based index). */
+  origins?: Map<number, "model" | "fallback">;
+  /** Blocks whose request was refused or failed, with the reason. */
+  failed?: Map<number, string>;
 }
 
 const unionBox = (a: Box, b: Box): Box => {
@@ -252,8 +274,13 @@ const repairMisnumberedTexts = (drafts: Map<number, ReadDraft>, blocks: TextBloc
   }
 };
 
-/** Turns the model's per-box answers into regions with the detector's boxes. */
-export const parseReadAnswer = (answer: unknown, blocks: TextBlock[]): ReadResult => {
+/**
+ * Turns the model's per-box answers into regions with the detector's boxes.
+ * A block the answer does not account for (no text and not marked
+ * is_text:false) becomes an unread region with empty source text, so a quiet
+ * refusal shows up instead of vanishing.
+ */
+export const parseReadAnswer = (answer: unknown, blocks: TextBlock[], provenance: ReadProvenance = {}): ReadResult => {
   type RawItem = {
     index?: unknown;
     is_text?: unknown;
@@ -284,12 +311,18 @@ export const parseReadAnswer = (answer: unknown, blocks: TextBlock[]): ReadResul
     return current;
   };
 
+  const notText = new Set<number>();
+  const answered = new Set<number>();
   items.forEach((item, position) => {
     const index = Number(item?.index);
     if (!Number.isInteger(index) || index < 1 || index > blocks.length) return;
-    if (item?.is_text === false) return;
+    if (item?.is_text === false) {
+      notText.add(index);
+      return;
+    }
     const textValue = String(item?.text || "").replace(/\s+/g, " ").trim();
     if (!textValue) return;
+    answered.add(index);
     const merge = Number(item?.same_balloon_as);
     if (
       Number.isInteger(merge) &&
@@ -334,8 +367,10 @@ export const parseReadAnswer = (answer: unknown, blocks: TextBlock[]): ReadResul
     }
     if (!box) continue;
     const orderedIndices = [...indices].sort((a, b) => blocks[a - 1].box.y - blocks[b - 1].box.y);
+    // The short side of a line box is its glyph height; for vertical lines
+    // the long side is the column length.
     const lineHeights = indices
-      .flatMap((index) => blocks[index - 1].lines.map((line) => line.box.h))
+      .flatMap((index) => blocks[index - 1].lines.map((line) => Math.min(line.box.w, line.box.h)))
       .sort((a, b) => a - b);
     regions.push({
       kind: draft.kind,
@@ -346,8 +381,32 @@ export const parseReadAnswer = (answer: unknown, blocks: TextBlock[]): ReadResul
       precise: true,
       lineHeight: lineHeights[Math.floor(lineHeights.length / 2)],
       speaker: draft.speaker,
+      reading: indices.some((index) => provenance.origins?.get(index) === "fallback") ? "fallback" : "model",
     });
   }
+
+  // Blocks with no answer at all: kept as unread regions (never cleaned or
+  // typeset while they have no translation). A block whose text moved to a
+  // neighbour (repairMisnumberedTexts) was answered and is not unread.
+  let unread = 0;
+  blocks.forEach((block, position) => {
+    const index = position + 1;
+    if (consumed.has(index) || answered.has(index) || notText.has(index)) return;
+    unread += 1;
+    const lineHeights = block.lines.map((line) => Math.min(line.box.w, line.box.h)).sort((a, b) => a - b);
+    const failure = provenance.failed?.get(index);
+    regions.push({
+      kind: "speech",
+      textBox: block.box,
+      sourceText: "",
+      confidence: 0,
+      order: regions.length,
+      precise: true,
+      lineHeight: lineHeights[Math.floor(lineHeights.length / 2)],
+      reading: "unread",
+      note: (failure ? `Not read: ${failure}` : "The reader returned no text for this block").slice(0, 300),
+    });
+  });
 
   const sourceLanguage =
     typeof decoded.source_language === "string" && decoded.source_language.trim()
@@ -359,6 +418,8 @@ export const parseReadAnswer = (answer: unknown, blocks: TextBlock[]): ReadResul
     pageConfidence: normalizeConfidence(decoded.page_confidence),
     sourceLanguage,
     scene: cleanLine(decoded.scene, 1500),
+    notText: notText.size,
+    unread,
   };
 };
 
@@ -453,19 +514,83 @@ export const buildReadRequest = async (
   width: number,
   height: number,
   blocks: TextBlock[],
+  crops?: string[],
 ): Promise<ModelRequest> => {
   const overlay = await buildNumberedOverlay(original, width, height, blocks);
-  const crops = await buildBlockCrops(original, width, height, blocks);
+  const cropImages = crops || (await buildBlockCrops(original, width, height, blocks));
   const parts: MessagePart[] = [
     { type: "text", text: buildReadInstructions(blocks.length) },
     { type: "image", mimeType: "image/jpeg", data: overlay.base64 },
   ];
-  crops.forEach((data, index) => {
+  cropImages.forEach((data, index) => {
     parts.push({ type: "text", text: `Crop ${index + 1}` });
     parts.push({ type: "image", mimeType: "image/jpeg", data });
   });
   return { system: READ_SYSTEM, parts, schema: READ_SCHEMA, temperature: 0.1, maxOutputTokens: 8192 };
 };
+
+export const buildCropInstructions = (count: number) =>
+  [
+    `You get ${count} close-up crop${count === 1 ? "" : "s"} of lettering from one comic page, each introduced by "Crop N", where N is the block's number on the page (numbers may skip).`,
+    "Return one item per crop:",
+    "- index: the crop number N.",
+    "- is_text: false when the crop has no readable lettering (artwork, texture, a stray mark, censor bars). Otherwise true.",
+    '- kind: "speech" (spoken balloon), "thought" (cloud or dashed balloon), "caption" (narration box), "sfx" (onomatopoeia drawn as artwork), "label" (signs, screens, notes).',
+    "- text: the exact lettering of that crop only, lines joined with single spaces, punctuation kept. Read vertical Japanese top-to-bottom, right-to-left. A crop may show pieces of neighbouring balloons at its edges; ignore them.",
+    "- same_balloon_as: only when this crop and another crop show the very same balloon (the detector split one balloon), that crop's number.",
+    "- speaker: optional; a name only when the crop itself shows one.",
+    "- confidence: 0-100.",
+    'Also give has_text, page_confidence (0-100) and source_language as a BCP-47 tag such as "ja", "en" or "ko".',
+  ].join("\n");
+
+export const CROP_READ_SCHEMA = {
+  type: "object",
+  properties: {
+    has_text: { type: "boolean" },
+    page_confidence: { type: "integer" },
+    source_language: { type: "string" },
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          index: { type: "integer" },
+          is_text: { type: "boolean" },
+          kind: { type: "string", enum: [...REGION_KINDS] },
+          text: { type: "string" },
+          same_balloon_as: { type: "integer" },
+          speaker: { type: "string" },
+          confidence: { type: "integer" },
+        },
+        required: ["index", "is_text", "kind", "text", "confidence"],
+      },
+    },
+  },
+  required: ["has_text", "page_confidence", "items"],
+};
+
+/**
+ * Crops only, no page image and no scene: what adult series always send and
+ * what any page falls back to after a refusal. `indices` are 1-based block
+ * numbers; a split request keeps the page's numbering.
+ */
+export const buildCropReadRequest = (crops: string[], indices: number[]): ModelRequest => {
+  const parts: MessagePart[] = [{ type: "text", text: buildCropInstructions(indices.length) }];
+  for (const index of indices) {
+    parts.push({ type: "text", text: `Crop ${index}` });
+    parts.push({ type: "image", mimeType: "image/jpeg", data: crops[index - 1] });
+  }
+  return { system: READ_SYSTEM, parts, schema: CROP_READ_SCHEMA, temperature: 0.1, maxOutputTokens: 8192 };
+};
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+export interface ReadBlocksResult extends ReadResult {
+  model: string;
+  fallbackUsed: boolean;
+  /** The page image was not sent (adult series or after a refusal). */
+  cropsOnly: boolean;
+}
 
 export const readBlocks = async ({
   ai,
@@ -474,6 +599,9 @@ export const readBlocks = async ({
   height,
   blocks,
   usage,
+  adult = false,
+  budget = createCallBudget(),
+  crops: givenCrops,
 }: {
   ai: AiSettings;
   original: Buffer;
@@ -481,8 +609,103 @@ export const readBlocks = async ({
   height: number;
   blocks: TextBlock[];
   usage: UsageBreakdown[];
-}): Promise<ReadResult & { model: string; fallbackUsed: boolean }> => {
-  const request = await buildReadRequest(original, width, height, blocks);
-  const answer = await callModel({ ai, choice: ai.reader, fallback: canReadImages(ai.readerFallback) ? ai.readerFallback : undefined, stage: "reading", request, usage });
-  return { ...parseReadAnswer(answer.json, blocks), model: answer.model, fallbackUsed: answer.fallbackUsed };
+  /** Adult series: crops only, from the first request. */
+  adult?: boolean;
+  /** Extra calls for working around refusals; shared with translation. */
+  budget?: CallBudget;
+  /** Prebuilt crops (tests). */
+  crops?: string[];
+}): Promise<ReadBlocksResult> => {
+  const crops = givenCrops || (await buildBlockCrops(original, width, height, blocks));
+  const fallback = canReadImages(ai.readerFallback) ? ai.readerFallback : undefined;
+  type RawItem = { index?: unknown };
+  const items: RawItem[] = [];
+  const origins = new Map<number, "model" | "fallback">();
+  const failed = new Map<number, string>();
+  const header: { has_text?: unknown; page_confidence?: unknown; source_language?: unknown; scene?: unknown } = {};
+  let model = ai.reader.model;
+  let fallbackUsed = false;
+  let answers = 0;
+
+  const take = (answer: { json: unknown; model: string; fallbackUsed: boolean }, indices: number[]) => {
+    const decoded = (answer.json || {}) as typeof header & { items?: RawItem[] };
+    const wanted = new Set(indices);
+    // Only answers for the crops that were sent; a split request must not
+    // overwrite a neighbour read by another request.
+    for (const item of Array.isArray(decoded.items) ? decoded.items : []) {
+      if (wanted.has(Number(item?.index))) items.push(item);
+    }
+    for (const index of indices) {
+      origins.set(index, answer.fallbackUsed ? "fallback" : "model");
+      failed.delete(index);
+    }
+    header.has_text ||= decoded.has_text;
+    header.page_confidence ??= decoded.page_confidence;
+    header.source_language ||= decoded.source_language;
+    header.scene ||= decoded.scene;
+    if (answers === 0) model = answer.model;
+    fallbackUsed ||= answer.fallbackUsed;
+    answers += 1;
+  };
+  const markFailed = (indices: number[], error: unknown) => {
+    for (const index of indices) failed.set(index, errorText(error).slice(0, 200));
+  };
+
+  let stopError: unknown = null;
+  const readGroup = async (indices: number[], alreadyFailed: boolean): Promise<void> => {
+    if (indices.length === 0 || stopError) return;
+    if (!alreadyFailed) {
+      try {
+        const answer = await callModel({
+          ai,
+          choice: ai.reader,
+          fallback,
+          stage: "reading",
+          request: buildCropReadRequest(crops, indices),
+          usage,
+          budget,
+        });
+        take(answer, indices);
+        return;
+      } catch (error) {
+        if (!isDegradable(error)) {
+          stopError = error;
+          if (!(error as ModelCallError).capped) markFailed(indices, error);
+          else for (const index of indices) if (!failed.has(index)) failed.set(index, "no extra calls left for this page");
+          return;
+        }
+        markFailed(indices, error);
+      }
+    }
+    if (indices.length === 1) return;
+    const middle = Math.ceil(indices.length / 2);
+    await readGroup(indices.slice(0, middle), false);
+    await readGroup(indices.slice(middle), false);
+  };
+
+  const all = blocks.map((_, position) => position + 1);
+  const cropsOnly = adult;
+  let usedCropsOnly = cropsOnly;
+  try {
+    // The first request is today's call (no budget); refusals of it are
+    // worked around with budgeted extra calls.
+    const request = cropsOnly
+      ? buildCropReadRequest(crops, all)
+      : await buildReadRequest(original, width, height, blocks, crops);
+    take(await callModel({ ai, choice: ai.reader, fallback, stage: "reading", request, usage }), all);
+  } catch (error) {
+    if (!isDegradable(error)) throw error;
+    markFailed(all, error);
+    usedCropsOnly = true;
+    // Not adult: the page image goes, the crops are tried once together.
+    // Adult (already crops only): straight to halves.
+    await readGroup(all, cropsOnly);
+  }
+  // Nothing read and the last word was quota or an outage: fail as before,
+  // so the job can retry later instead of completing an empty page.
+  if (answers === 0 && stopError && !(stopError as ModelCallError).capped) throw stopError;
+
+  if (usedCropsOnly) items.sort((a, b) => Number(a.index) - Number(b.index));
+  const parsed = parseReadAnswer({ ...header, scene: cropsOnly ? undefined : header.scene, items }, blocks, { origins, failed });
+  return { ...parsed, model, fallbackUsed, cropsOnly: usedCropsOnly };
 };

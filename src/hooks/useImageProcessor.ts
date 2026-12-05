@@ -2,12 +2,14 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import {
   cancelPageJob,
+  enqueueSeriesPages,
   startPageJob,
 } from "../services/translation.service";
 import { useSeriesStore } from "../stores/useSeriesStore";
 import { useSettingsStore } from "../stores/useSettingsStore";
 import { useUIStore } from "../stores/useUIStore";
 import { ProcessedImage } from "../types";
+import { queueKeys } from "./useJobQueue";
 import { jobKeys, usePageJobs } from "./usePageJobs";
 import { seriesKeys, useSeriesImagesQuery } from "./useSeriesQueries";
 
@@ -28,6 +30,7 @@ export const useImageProcessor = () => {
     (seriesId: string) => {
       queryClient.invalidateQueries({ queryKey: jobKeys.series(seriesId) });
       queryClient.invalidateQueries({ queryKey: seriesKeys.images(seriesId) });
+      queryClient.invalidateQueries({ queryKey: queueKeys.all });
     },
     [queryClient],
   );
@@ -79,29 +82,63 @@ export const useImageProcessor = () => {
     [activeSeriesId, byImage, refresh],
   );
 
-  /** Queues every page that is not completed. The server processes them in order. */
+  /**
+   * Queues pages on the server in one request: every page that is not
+   * translated, or the given ones. The server runs them in page order, so
+   * the tab can be closed as soon as this returns.
+   */
+  const queuePages = useCallback(
+    async (imageIds?: string[]) => {
+      if (!activeSeriesId) return null;
+      try {
+        const result = await enqueueSeriesPages(activeSeriesId, { ...jobOptions(), imageIds });
+        refresh(activeSeriesId);
+        void refetch();
+        return result;
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : "Pages could not be queued.", "error", 6500);
+        refresh(activeSeriesId);
+        return null;
+      }
+    },
+    [activeSeriesId, jobOptions, refetch, refresh, showToast],
+  );
+
+  /** Queues every page that is not completed. */
   const processAll = useCallback(async () => {
     if (!activeSeriesId || !images || images.length === 0) return;
-    const pending = images.filter(
-      (img) => img.status !== "completed" && !byImage.get(img.id)?.stage.match(/queued|detecting|translating|rendering/),
-    );
-    if (pending.length === 0) {
-      showToast("Every page is already translated.", "info", 4000);
+    const result = await queuePages();
+    if (!result) return;
+    if (result.queued === 0) {
+      showToast(
+        result.alreadyActive > 0 ? "Every remaining page is already queued." : "Every page is already translated.",
+        "info",
+        4000,
+      );
       return;
     }
-
-    let queued = 0;
-    for (const image of pending) {
-      if (await processImage(image)) queued += 1;
-    }
     showToast(
-      `${queued}/${pending.length} pages queued. The server keeps working if you close this tab.`,
-      queued === pending.length ? "success" : "info",
+      `${result.queued} page${result.queued === 1 ? "" : "s"} queued. The server keeps working if you close this tab.`,
+      "success",
       6000,
     );
-    refresh(activeSeriesId);
-    void refetch();
-  }, [activeSeriesId, byImage, images, processImage, refetch, refresh, showToast]);
+  }, [activeSeriesId, images, queuePages, showToast]);
 
-  return { processImage, processAll, cancelProcessing, isProcessingAll: hasActive };
+  /** Queues the given pages, translated ones included. */
+  const processSelected = useCallback(
+    async (imageIds: string[]) => {
+      if (imageIds.length === 0) return;
+      const result = await queuePages(imageIds);
+      if (!result) return;
+      const skipped = result.alreadyActive ? ` ${result.alreadyActive} already in the queue.` : "";
+      showToast(
+        `${result.queued} selected page${result.queued === 1 ? "" : "s"} queued.${skipped}`,
+        result.queued > 0 ? "success" : "info",
+        5000,
+      );
+    },
+    [queuePages, showToast],
+  );
+
+  return { processImage, processAll, processSelected, cancelProcessing, isProcessingAll: hasActive };
 };
