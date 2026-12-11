@@ -58,9 +58,10 @@ export interface ProcessingMetadata {
   /**
    * Regions this run could not finish, counted when the page completed:
    * unread (no text came back), refused or failed (no translation), mt
-   * (machine translation fallback). Absent when everything went through.
+   * (machine translation fallback), kinship (adult series: a family word is
+   * still in the translation). Absent when everything went through.
    */
-  attention?: { unread: number; refused: number; failed: number; mt: number };
+  attention?: { unread: number; refused: number; failed: number; mt: number; kinship?: number };
   completedAt: string;
 }
 

@@ -4,6 +4,7 @@ import { isRefusalText } from "@/server/llm/refusal";
 import { callModel } from "@/server/llm/run";
 import { CallBudget, createCallBudget, isDegradable, ModelCallError } from "@/server/llm/types";
 import { AiSettings, UsageBreakdown } from "@/types";
+import { kinshipLanguage, kinshipTerms, stillHasKinship } from "@/layout/kinship";
 
 /**
  * Translation stage: text only, one call per page with every item in reading
@@ -69,12 +70,33 @@ const formatStory = (story: StoryPage[]) =>
     })
     .join("\n");
 
+/** Turkish has everyday words for family that are easy to slip into. */
+const kinshipAddressHint = (targetLanguage: string) =>
+  kinshipLanguage(targetLanguage) === "tr"
+    ? ' In Turkish never use "abi", "abla", "ağabey", "anne", "baba", "kardeşim", "teyze", "amca", "dayı", "yenge", "üvey", "oğlum" or "kızım" for these characters; use the name, or "canım", "tatlım", "sevgilim", "bebeğim" where an address is needed.'
+    : "";
+
+/**
+ * House rule for adult series: no family relationships between characters.
+ * It outranks the source, the reader's scene and speakers, earlier pages and
+ * the glossary; `kinship.ts` checks the result.
+ */
+const noKinshipRules = (targetLanguage: string) => [
+  "House rule, stronger than the source, the scene, the speaker names, previous pages and the glossary: no family relationships between characters.",
+  "- Never call, describe or imply characters as relatives of each other: no words for mother, father, sister, brother, aunt, uncle, cousin, niece, nephew, son, daughter, in-laws or step-family, no \"mommy\"/\"daddy\" as an address, and no romanised honorifics such as onii-chan, onee-san, okaa-san, aniki or imouto.",
+  `- A family form of address becomes the character's name when you know it, otherwise a neutral or affectionate address that is natural in ${targetLanguage}, or it is dropped.${kinshipAddressHint(targetLanguage)}`,
+  "- A line that only works through a family tie (\"we are siblings\", \"your own son\", \"what would Mom say\", blood, the taboo of it) is rewritten so the characters are unrelated adults, keeping the feeling and the heat. Never mention incest, blood ties or that the act is forbidden because of family.",
+  "- Speaker names and the scene may name a relation (\"older sister\", \"mother\"); use them only to tell who is who, never carry the relation into the text. Previously translated pages may still contain family words; do not copy them.",
+];
+
 const adultRules = (targetLanguage: string) => [
-  "This is an adult (18+) erotic work and the editor has verified that every character is an adult. Translate it as erotica, faithfully and with full heat:",
+  "This is an adult (18+) erotic work and the editor has verified that every character is an adult. Localise it as erotica for a native adult reader, not word for word:",
   "- Never soften, censor, euphemise, skip or moralise. Explicit lines stay explicit, crude lines stay crude, tender lines stay tender.",
+  `- Do not translate literally. Keep what each line means and where the scene is going, then say it the way the most seductive, arousing ${targetLanguage} erotica would: sensual, hungry, provocative. Flat or stiff source lines may be made hotter and more alive; never invent acts or events that are not there. For example, a literal "It feels good." can become "Mmh... so good... don't stop♥".`,
   `- Use the erotic vocabulary a native adult reader of ${targetLanguage} expects, never clinical or textbook terms.`,
   `- Moans, gasps, panting and cries of pleasure become expressive ${targetLanguage} interjections with stretched vowels, broken words, "..." and "!". Keep hearts (♥) where the source has them, in speech and thought items only.`,
-  "- Dirty talk, teasing, begging and confessions should sound seductive and passionate, and follow the escalation of the scene.",
+  "- Dirty talk, teasing, begging and confessions should sound seductive and passionate, and follow the escalation of the scene: from teasing to desire to abandon.",
+  ...noKinshipRules(targetLanguage),
 ];
 
 /** Items as the model sees them: the budget goes out as `max_chars`. */
@@ -175,6 +197,8 @@ export interface TranslateItemsResult {
   outcomes: Map<string, ItemOutcome>;
   /** Why an item ended refused or failed, short. */
   notes: Map<string, string>;
+  /** Adult series: family words still in a translation after the rewrite request, by id. */
+  kinship: Map<string, string[]>;
   model: string;
   fallbackUsed: boolean;
 }
@@ -206,7 +230,7 @@ export const translateItems = async ({
   const notes = new Map<string, string>();
   const translations = new Map<string, string>();
   if (items.length === 0) {
-    return { translations, outcomes, notes, model: ai.translator.model, fallbackUsed: false };
+    return { translations, outcomes, notes, kinship: new Map(), model: ai.translator.model, fallbackUsed: false };
   }
   const kinds = new Map(items.map((item) => [item.id, item.kind]));
   const sources = new Map(items.map((item) => [item.id, item.text]));
@@ -368,7 +392,29 @@ export const translateItems = async ({
   // before, so the job can retry later (the reading is already saved).
   if (translations.size === 0 && stopped && !(stopped as ModelCallError).capped) throw stopped;
 
-  return { translations, outcomes, notes, model, fallbackUsed };
+  // Adult series: lines that still carry a family word get one rewrite
+  // request; what it cannot fix is kept and flagged for the editor.
+  const kinship = new Map<string, string[]>();
+  if (context?.adult) {
+    const flagged: KinshipItem[] = [];
+    for (const item of items) {
+      const text = translations.get(item.id);
+      const found = text ? kinshipTerms(text, targetLanguage) : [];
+      if (found.length) flagged.push({ id: item.id, kind: item.kind, speaker: item.speaker, source: item.text, translation: text!, found, maxChars: item.maxChars });
+    }
+    if (flagged.length > 0) {
+      const rewritten = stopped
+        ? null
+        : await rewriteKinship({ ai, targetLanguage, customInstructions, context, items: flagged, usage, budget });
+      for (const item of flagged) {
+        const text = rewritten?.get(item.id);
+        if (text) translations.set(item.id, text);
+        else kinship.set(item.id, item.found);
+      }
+    }
+  }
+
+  return { translations, outcomes, notes, kinship, model, fallbackUsed };
 };
 
 /** A translation that came out too long for its balloon. */
@@ -470,11 +516,122 @@ export const shortenItems = async ({
       const text = cleanTranslation(item.kind, entry.text);
       if (!text || (isRefusalText(text) && !isRefusalText(item.source))) continue;
       if (Array.from(text).length >= Array.from(item.translation).length) continue;
+      // A shorter line must not bring a family word back.
+      if (context?.adult && kinshipTerms(text, targetLanguage).some((term) => !stillHasKinship(item.translation, [term]))) continue;
       shorter.set(item.id, text);
     }
     return shorter;
   } catch (error) {
     console.warn("Shorten round skipped:", errorText(error).slice(0, 200));
+    return null;
+  }
+};
+
+/** A translation that still names a family relation between characters. */
+export interface KinshipItem {
+  id: string;
+  kind: RegionKind;
+  speaker?: string;
+  source: string;
+  translation: string;
+  /** The family words found in it. */
+  found: string[];
+  maxChars?: number;
+}
+
+export const KINSHIP_MARKER = "These translations still name or imply a family relationship between characters.";
+
+export const buildKinshipPrompt = ({
+  targetLanguage,
+  customInstructions,
+  context,
+  items,
+}: {
+  targetLanguage: string;
+  customInstructions?: string | null;
+  context?: TranslationContext;
+  items: KinshipItem[];
+}) => {
+  const contextLines = seriesLines(context);
+  const custom = customInstructions?.trim();
+  return [
+    `You are an expert manga, comic and webtoon localiser working in ${targetLanguage}.`,
+    contextLines.length ? contextLines.join("\n") : "",
+    ...adultRules(targetLanguage),
+    `${KINSHIP_MARKER} Rewrite every item in ${targetLanguage} so that it follows the house rule above.`,
+    "Rules:",
+    '- "source" is the original line, "translation" the current one, "speaker" who says it and "found" the family words in it. Remove those words and any family meaning: use the character\'s name, a neutral or affectionate address, or nothing.',
+    "- Keep everything else: what the line says, its heat, the speaker's voice and roughly its length (within \"max_chars\" where given).",
+    "- Return exactly one translation per id. Do not insert line breaks.",
+    custom ? `Additional instructions from the editor:\n${custom}` : "",
+    `Items:\n${JSON.stringify(
+      items.map(({ id, kind, speaker, source, translation, found, maxChars }) => ({
+        id,
+        kind,
+        ...(speaker ? { speaker } : {}),
+        source,
+        translation,
+        found,
+        ...(maxChars ? { max_chars: maxChars } : {}),
+      })),
+    )}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+};
+
+/**
+ * One request to rewrite lines that still carry a family word. Like the
+ * shorten round it draws from the page's budget and is never retried; on any
+ * failure it returns null. Answers that are empty, read as a refusal or still
+ * contain a family word are left out.
+ */
+export const rewriteKinship = async ({
+  ai,
+  targetLanguage,
+  customInstructions,
+  context,
+  items,
+  usage,
+  budget,
+}: {
+  ai: AiSettings;
+  targetLanguage: string;
+  customInstructions?: string | null;
+  context?: TranslationContext;
+  items: KinshipItem[];
+  usage: UsageBreakdown[];
+  budget: CallBudget;
+}): Promise<Map<string, string> | null> => {
+  if (items.length === 0) return null;
+  try {
+    const answer = await callModel({
+      ai,
+      choice: ai.translator,
+      fallback: ai.translatorFallback,
+      stage: "translation",
+      request: {
+        parts: [{ type: "text", text: buildKinshipPrompt({ targetLanguage, customInstructions, context, items }) }],
+        schema: TRANSLATION_SCHEMA,
+        temperature: TEMPERATURE,
+      },
+      usage,
+      budget,
+    });
+    const byId = new Map(items.map((item) => [item.id, item]));
+    const decoded = (answer.json || {}) as { translations?: Array<{ id?: unknown; text?: unknown }> };
+    const rewritten = new Map<string, string>();
+    for (const entry of Array.isArray(decoded.translations) ? decoded.translations : []) {
+      const item = byId.get(String(entry?.id || ""));
+      if (!item || rewritten.has(item.id)) continue;
+      const text = cleanTranslation(item.kind, entry.text);
+      if (!text || (isRefusalText(text) && !isRefusalText(item.source))) continue;
+      if (kinshipTerms(text, targetLanguage).length > 0) continue;
+      rewritten.set(item.id, text);
+    }
+    return rewritten;
+  } catch (error) {
+    console.warn("Kinship rewrite skipped:", errorText(error).slice(0, 200));
     return null;
   }
 };

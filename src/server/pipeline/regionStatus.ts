@@ -1,5 +1,6 @@
 import { Region, RegionStatus } from "@/layout/types";
 import { ProcessingMetadata } from "@/types";
+import { stillHasKinship } from "@/layout/kinship";
 
 /**
  * Per-region pipeline status helpers. Pure, so the pipeline, the renderer's
@@ -20,6 +21,7 @@ export const countAttention = (regions: Region[]): ProcessingMetadata["attention
     refused: open.filter((region) => region.status?.reading !== "unread" && region.status?.translation === "refused").length,
     failed: open.filter((region) => region.status?.reading !== "unread" && region.status?.translation === "failed").length,
     mt: regions.filter((region) => region.status?.translation === "mt").length,
+    kinship: regions.filter((region) => !region.hidden && stillHasKinship(region.translatedText, region.status?.kinship)).length,
   };
-  return counts.unread + counts.refused + counts.failed + counts.mt > 0 ? counts : undefined;
+  return counts.unread + counts.refused + counts.failed + counts.mt + counts.kinship > 0 ? counts : undefined;
 };

@@ -134,11 +134,12 @@ const DeveloperMeta: React.FC<{ image: ProcessedImage }> = ({ image }) => {
 export const pageAttention = (image: ProcessedImage) => {
   const counts = image.usage?.processing?.attention;
   if (!counts) return null;
-  const open = counts.unread + counts.refused + counts.failed;
+  const open = counts.unread + counts.refused + counts.failed + (counts.kinship ?? 0);
   const parts = [
     counts.unread ? `${counts.unread} not read` : "",
     counts.refused ? `${counts.refused} refused` : "",
     counts.failed ? `${counts.failed} not translated` : "",
+    counts.kinship ? `${counts.kinship} with a family word left` : "",
     counts.mt ? `${counts.mt} machine-translated` : "",
   ].filter(Boolean);
   return {

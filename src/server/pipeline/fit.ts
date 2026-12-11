@@ -65,7 +65,7 @@ export const translateRegions = async ({
       speaker: region.speaker,
       maxChars: budgets?.get(region.id),
     }));
-  const { translations, outcomes, notes, model, fallbackUsed } = await translateItems({
+  const { translations, outcomes, notes, kinship, model, fallbackUsed } = await translateItems({
     ai: settings.ai,
     targetLanguage: settings.targetLanguage,
     customInstructions: settings.customInstructions,
@@ -86,6 +86,7 @@ export const translateRegions = async ({
         status: compactStatus({
           reading: region.status?.reading,
           translation: outcome,
+          kinship: kinship.get(region.id)?.slice(0, 10),
           note: notes.get(region.id),
         }),
       };

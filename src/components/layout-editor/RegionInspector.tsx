@@ -1,4 +1,5 @@
 import { FONT_FAMILIES, FONT_FAMILY_IDS, FontFamilyId } from "@/layout/fonts";
+import { stillHasKinship } from "@/layout/kinship";
 import { RegionPlan } from "@/layout/plan";
 import { Region, REGION_KINDS, RegionKind } from "@/layout/types";
 import {
@@ -74,6 +75,12 @@ const statusLines = (region: Region): { text: string; warn: boolean }[] => {
   }
   if (status.shortened) {
     lines.push({ text: "Shortened to fit the balloon; the first translation was too long.", warn: false });
+  }
+  if (stillHasKinship(region.translatedText, status.kinship)) {
+    lines.push({
+      text: `Family word left in the translation (${status.kinship!.join(", ")}). Adult series use no family relations; edit the line by hand.`,
+      warn: true,
+    });
   }
   return lines;
 };

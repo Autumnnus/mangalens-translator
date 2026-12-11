@@ -170,6 +170,8 @@ export const regionSchema = z.object({
       translation: z.enum(["ok", "refused", "failed", "mt"]).optional(),
       /** The first translation did not fit its balloon; a shorter one was asked for and kept. */
       shortened: z.boolean().optional(),
+      /** Adult series: family words the pipeline could not remove from the translation. */
+      kinship: z.array(z.string().max(40)).max(10).optional(),
       note: z.string().max(300).optional(),
     })
     .optional(),
